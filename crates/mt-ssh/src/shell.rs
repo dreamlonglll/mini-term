@@ -59,6 +59,13 @@
 //!   连接已死,掐断传输,[`ShellEnd::ConnectionLost`] 写 OpenSSH 的原文
 //!   `Timeout, server … not responding.`。
 //!
+//! # 同一条连接上的 SFTP
+//!
+//! [`ShellSession::sftp`] 给出一个可克隆的入口([`ShellSftp`]),在终端这条**已认证**的连接上
+//! 另开 SFTP channel:密码 / OTP 是用户在终端里现敲的(没存进配置)时会话池登不上去,而这里
+//! 不必再认证一次,看到的文件权限也与终端里那个用户完全一致。它不延长连接的寿命(只握弱引用):
+//! 终端一收场,在途的 SFTP 随传输一起断,之后再开报「会话已结束」。
+//!
 //! # 关闭口径
 //!
 //! [`ShellSession::close`](与 Drop 同效):EOF + 关 channel + DISCONNECT,限时
@@ -67,19 +74,19 @@
 //! `on_exit` 恰好回调一次,在这之前的输出都已交付完。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use mt_core::SshConnection;
 use russh::client::{Handle, Msg};
-use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Pty, Sig};
+use russh::{ChannelMsg, ChannelReadHalf, ChannelStream, ChannelWriteHalf, Pty, Sig};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::auth::ClientNotes;
 use crate::connect::{self, ConnectOptions, Link};
 use crate::interact::Interaction;
 use crate::known_hosts::MtClient;
-use crate::pool::{AcquireError, AcquireErrorKind, SshClientEnv};
+use crate::pool::{AcquireError, AcquireErrorKind, SftpTransferError, SshClientEnv};
 use crate::target::{self, ResolvedHost};
 use crate::transport::{fmt_duration, KillOnDrop};
 
@@ -230,6 +237,73 @@ pub struct ShellSession {
     /// 上次下发的尺寸 `(cols, rows)`,[`Self::resize`] 用它去重。
     size: Mutex<(u16, u16)>,
     target_label: String,
+    /// 在这条连接上开 SFTP 的入口,见 [`Self::sftp`]。
+    sftp: ShellSftp,
+}
+
+/// 在终端 shell 那条连接上开 SFTP channel 的入口(见模块注释「同一条连接上的 SFTP」)。
+/// 克隆廉价;只握连接的弱引用,不妨碍终端收场。
+#[derive(Clone)]
+pub struct ShellSftp {
+    handle: Weak<Handle<MtClient>>,
+    shared: Arc<Shared>,
+    target_label: String,
+}
+
+impl ShellSftp {
+    /// 终端会话已经结束(远端退出、连接断开或上层关闭):再开 SFTP 一定失败。
+    pub fn is_ended(&self) -> bool {
+        self.shared.is_ended()
+    }
+
+    /// 等到终端会话结束;已经结束的立即返回。连接没了之后,在途的 SFTP 请求自己要等到超时才
+    /// 知道 —— 不想让用户干等的,拿它一起竞速。
+    pub async fn ended(&self) {
+        stopped(&mut self.shared.stop.subscribe()).await;
+    }
+
+    /// 开一个 SFTP channel,整段至多 `timeout`。失败一律算 transport 级;这条连接没有「淘汰后重连」
+    /// 可言,调用方至多原样再试一次。
+    pub(crate) async fn open_sftp_stream(
+        &self,
+        timeout: Duration,
+    ) -> Result<ChannelStream<Msg>, SftpTransferError> {
+        let ended = || {
+            SftpTransferError::Transport(format!(
+                "the SSH session to {} has ended",
+                self.target_label
+            ))
+        };
+        if self.is_ended() {
+            return Err(ended());
+        }
+        let handle = self.handle.upgrade().ok_or_else(ended)?;
+        let opening = async {
+            let channel = handle.channel_open_session().await.map_err(|e| {
+                SftpTransferError::Transport(format!("channel_open_session failed: {e}"))
+            })?;
+            channel.request_subsystem(true, "sftp").await.map_err(|e| {
+                SftpTransferError::Transport(format!("request_subsystem(sftp) failed: {e}"))
+            })?;
+            Ok::<_, SftpTransferError>(channel)
+        };
+        match tokio::time::timeout(timeout, opening).await {
+            Ok(channel) => Ok(channel?.into_stream()),
+            Err(_) => Err(SftpTransferError::Transport(format!(
+                "opening an SFTP channel on the terminal connection timed out after {}",
+                fmt_duration(timeout)
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Debug for ShellSftp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellSftp")
+            .field("target", &self.target_label)
+            .field("ended", &self.is_ended())
+            .finish()
+    }
 }
 
 impl ShellSession {
@@ -269,6 +343,11 @@ impl ShellSession {
     /// `user@host:port`,显示用。
     pub fn target_label(&self) -> &str {
         &self.target_label
+    }
+
+    /// 在这条连接上开 SFTP 的入口(见模块注释「同一条连接上的 SFTP」)。
+    pub fn sftp(&self) -> ShellSftp {
+        self.sftp.clone()
     }
 
     fn ensure_open(&self) -> Result<(), String> {
@@ -394,6 +473,12 @@ where
         (host.host_name.clone(), host.port),
     ));
     let (commands, command_rx) = mpsc::unbounded_channel();
+    let handle = Arc::new(handle);
+    let sftp = ShellSftp {
+        handle: Arc::downgrade(&handle),
+        shared: Arc::clone(&shared),
+        target_label: target_label.clone(),
+    };
     tokio::spawn(drive(Driver {
         handle,
         transport,
@@ -411,6 +496,7 @@ where
         shared,
         size: Mutex::new((request.cols, request.rows)),
         target_label,
+        sftp,
     })
 }
 
@@ -871,7 +957,8 @@ enum Command {
 
 /// 驱动任务持有的东西:连接本身(handle + 传输开关)与 channel 的写半边。
 struct Driver {
-    handle: Handle<MtClient>,
+    /// 唯一的强引用在这里([`ShellSftp`] 只握弱引用):驱动结束,连接就没人再用得上。
+    handle: Arc<Handle<MtClient>>,
     transport: KillOnDrop,
     write: ChannelWriteHalf<Msg>,
     commands: mpsc::UnboundedReceiver<Command>,

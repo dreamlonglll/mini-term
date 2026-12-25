@@ -1120,9 +1120,10 @@ impl WorkbenchArea {
             DocumentSource::Local { .. } | DocumentSource::Remote { .. } => None,
         };
         // 项目外的文件:页签悬停给完整路径(标题只有文件名,看不出它不在项目里)
-        let tip = source
-            .is_external()
-            .then(|| source.path().display().to_string());
+        let tip = source.is_external().then(|| {
+            crate::ssh_files::preview_origin(source.path())
+                .unwrap_or_else(|| source.path().display().to_string())
+        });
         // 换页后 render 那次激活也要静默(见 `quiet_page`);正常打开清掉上一趟留的
         self.quiet_page = (!take_focus).then(|| key.clone());
         // 明确要看某个文件(快速打开、搜索结果、Git 更改列表的「打开文件」……):Git diff 吸附栏

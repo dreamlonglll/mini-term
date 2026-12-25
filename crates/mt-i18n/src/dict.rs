@@ -10,11 +10,11 @@
 use crate::Namespace;
 
 /// 命名空间总数（生成器对账用，测试断言防漂移）
-pub const NAMESPACE_COUNT: usize = 40;
+pub const NAMESPACE_COUNT: usize = 41;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2747;
+pub const ZH_ENTRY_COUNT: usize = 2775;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2747;
+pub const EN_ENTRY_COUNT: usize = 2775;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -5176,6 +5176,69 @@ static SSH_ASSOC_EN: &[(&str, &str)] = &[
 ];
 
 #[rustfmt::skip]
+static SSH_FILES_ZH: &[(&str, &str)] = &[
+    ("cancelTransfer", "取消传输"),
+    ("cancelled", "传输已取消，已完成的 {count} 项保留"),
+    ("closeTip", "收起（右键菜单可以再打开）"),
+    ("downloading", "下载 {name}"),
+    ("dropHint", "释放以上传到 {path}"),
+    ("empty", "空文件夹"),
+    ("fetching", "正在取 {name} 的预览…"),
+    ("hide", "收起 SSH 文件面板"),
+    ("items", "{count} 项"),
+    ("loading", "正在读取…"),
+    ("notOpenable", "{name} 不是普通文件，没法预览"),
+    ("open", "打开"),
+    ("opening", "正在打开 {name}…"),
+    ("pathPlaceholder", "输入服务器上的路径，回车打开"),
+    ("preview", "预览（只读）"),
+    ("previewFailed", "预览 {name} 失败：{error}"),
+    ("refresh", "刷新"),
+    ("retry", "重试"),
+    ("selected", "已选 {count} 项"),
+    ("show", "显示 SSH 文件面板"),
+    ("stalled", "已停 {seconds} 秒，恢复后接着传"),
+    ("symlink", "软链接"),
+    ("tooLarge", "{name} 有 {size}，超过了预览上限 {limit}，请下载后查看"),
+    ("up", "上一级"),
+    ("upload", "上传到当前目录"),
+    ("uploaded", "已上传到：{path}"),
+    ("uploading", "上传 {name}"),
+    ("waited", "已等 {seconds} 秒"),
+];
+#[rustfmt::skip]
+static SSH_FILES_EN: &[(&str, &str)] = &[
+    ("cancelTransfer", "Cancel transfer"),
+    ("cancelled", "Transfer cancelled. Finished items kept: {count}"),
+    ("closeTip", "Hide (reopen from the context menu)"),
+    ("downloading", "Downloading {name}"),
+    ("dropHint", "Release to upload to {path}"),
+    ("empty", "Empty folder"),
+    ("fetching", "Fetching a preview of {name}…"),
+    ("hide", "Hide SSH Files Panel"),
+    ("items", "{count} items"),
+    ("loading", "Loading…"),
+    ("notOpenable", "{name} is not a regular file and can't be previewed"),
+    ("open", "Open"),
+    ("opening", "Opening {name}…"),
+    ("pathPlaceholder", "Type a path on the server, press Enter"),
+    ("preview", "Preview (Read-Only)"),
+    ("previewFailed", "Could not preview {name}: {error}"),
+    ("refresh", "Refresh"),
+    ("retry", "Retry"),
+    ("selected", "{count} selected"),
+    ("show", "Show SSH Files Panel"),
+    ("stalled", "stalled {seconds}s, will resume"),
+    ("symlink", "Symbolic link"),
+    ("tooLarge", "{name} is {size}, over the {limit} preview limit. Download it to view it"),
+    ("up", "Parent folder"),
+    ("upload", "Upload to current folder"),
+    ("uploaded", "Uploaded to: {path}"),
+    ("uploading", "Uploading {name}"),
+    ("waited", "waited {seconds}s"),
+];
+
+#[rustfmt::skip]
 static SSH_MODAL_ZH: &[(&str, &str)] = &[
     ("addConnection", "+ 添加连接"),
     ("addGroup", "新增分组"),
@@ -5946,6 +6009,11 @@ pub static NAMESPACES: &[Namespace] = &[
         name: "sshAssoc",
         zh: SSH_ASSOC_ZH,
         en: SSH_ASSOC_EN,
+    },
+    Namespace {
+        name: "sshFiles",
+        zh: SSH_FILES_ZH,
+        en: SSH_FILES_EN,
     },
     Namespace {
         name: "sshModal",

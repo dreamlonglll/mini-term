@@ -48,6 +48,7 @@ use crate::overlay;
 use crate::popover_reveal::{Chrome, RevealState, ShadowMode, reveal_frame};
 use crate::redraw;
 use crate::ssh_activity::SshActivityView;
+use crate::ssh_files::{DragFilesDivider, FilesDock};
 use crate::store::{AppStore, TerminalZoom};
 use crate::toast;
 use mt_ui::wave::WaveExt as _;
@@ -79,6 +80,9 @@ const FLASH_DURATION: Duration = Duration::from_millis(300);
 
 /// 退出 / 起不来之后多久之内的 Enter 不算「重新启动」。
 const RESTART_ENTER_GRACE: Duration = Duration::from_millis(500);
+
+/// 终端网格四周的内衬。
+const TERMINAL_PAD: f32 = 8.0;
 
 /// 「回到底部」浮钮离终端本体右缘 / 下缘的距离。
 const SCROLL_BUTTON_RIGHT: f32 = 24.0;
@@ -148,6 +152,8 @@ pub struct TerminalPane {
     dirty_while_hidden: bool,
     _redraw_pump: Task<()>,
     ssh_activity: Entity<SshActivityView>,
+    /// 右侧的 SSH 文件面板。
+    files: FilesDock,
 }
 
 impl TerminalPane {
@@ -310,6 +316,7 @@ impl TerminalPane {
             dirty_while_hidden: false,
             _redraw_pump: redraw_pump,
             ssh_activity,
+            files: FilesDock::default(),
         }
     }
 
@@ -336,8 +343,12 @@ impl TerminalPane {
                     if cx.has_active_drag() {
                         return false;
                     }
-                    if let Some((rows, cols)) = pane.pending_pty_size.take() {
-                        pane.session.apply_pty_resize(rows, cols);
+                    if pane.pending_pty_size.take().is_some() {
+                        // 按终端此刻的尺寸下:等的这一会儿里 SSH 会话可能收场了,grid 已经
+                        // 回到没有文件面板时的宽度(见 `TerminalSession::set_undocked_size`)
+                        let size = pane.session.emulator().term_size();
+                        pane.session
+                            .apply_pty_resize(size.screen_lines as u16, size.columns as u16);
                     }
                     true
                 });
@@ -1179,7 +1190,10 @@ pub(crate) fn connect_ssh(pty_id: u32, conn: SshConnection, window: &mut Window,
             session.write_ssh_command(line.as_bytes(), password);
             if let Some(terminal) = terminal {
                 let _ = cx.update(|window, cx| {
-                    terminal.update(cx, |pane, cx| pane.focus(window, cx));
+                    terminal.update(cx, |pane, cx| {
+                        pane.files.note_system_ssh(conn);
+                        pane.focus(window, cx);
+                    });
                 });
             }
         })
@@ -1454,7 +1468,7 @@ impl TerminalPane {
             remote || project_id.is_none(),
             self.session.in_ssh_takeover(),
         );
-        if !ssh_menu.is_empty() {
+        if !ssh_menu.is_empty() || self.files.menu_state(&self.session).is_some() {
             entries.push(menu::separator());
             if ssh_menu.connect {
                 entries.push(crate::ssh_quick_connect::menu_entry(store.clone(), pty_id));
@@ -1467,6 +1481,12 @@ impl TerminalPane {
                     pty_id,
                     project_id,
                 ));
+            }
+            if let Some(open) = self.files.menu_state(&self.session) {
+                let label = if open { "hide" } else { "show" };
+                entries.push(menu::item(t("sshFiles", label), move |window, cx| {
+                    let _ = this.update(cx, |pane, cx| pane.set_files_open(!open, window, cx));
+                }));
             }
             if ssh_menu.disconnect {
                 let session = self.session.clone();
@@ -1511,6 +1531,92 @@ impl TerminalPane {
         };
         Some(reveal_frame(bar, state, Some(chrome)).into_any_element())
     }
+}
+
+impl TerminalPane {
+    #[cfg(test)]
+    pub(crate) fn files_dock(&mut self) -> &mut FilesDock {
+        &mut self.files
+    }
+
+    /// 指针(窗口坐标)在不在右侧的 SSH 文件面板上。
+    pub(crate) fn over_files_panel(&self, position: Point<Pixels>, cx: &App) -> bool {
+        self.files.contains(position, cx)
+    }
+
+    /// SSH 连上 / 断开了:文件面板跟着出现 / 收起,重画时对账(见 [`FilesDock::sync`])。
+    pub(crate) fn on_ssh_link_changed(&mut self, cx: &mut Context<Self>) {
+        self.files.note_change();
+        cx.notify();
+    }
+
+    /// 打开 / 收起文件面板;收起后键盘回终端。
+    pub(crate) fn set_files_open(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.set_open(open, &self.session);
+        if !open {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// 文件面板这会儿开不开着,以及这一帧要画的(往外滑的几帧里不算开着,照样要画)。没开着就顺手把
+    /// 「面板收起后的尺寸」撤掉。
+    fn render_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (bool, Option<AnyElement>) {
+        let had_focus = self.files.has_focus(window, cx);
+        let open = self.files.sync(&self.session, window, cx);
+        if !open {
+            self.session.set_undocked_size(None);
+            if had_focus {
+                // 连接断了、面板跟着没了:键盘别落空
+                let focus = self.focus.clone();
+                window.defer(cx, move |window, cx| window.focus(&focus, cx));
+            }
+        }
+        (open, self.files.render(self.session.pty_id(), window))
+    }
+
+    /// 文件面板开着时,量一遍整个终端区(终端 + 面板),把「面板收起后」终端有几行几列告诉会话
+    /// (为什么见 [`TerminalSession::set_undocked_size`])。
+    fn note_dock_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mt_ui::terminal::is_grid_resize_frozen() {
+            return;
+        }
+        let pad = px(2.0 * TERMINAL_PAD);
+        let area = gpui::size(bounds.size.width - pad, bounds.size.height - pad);
+        let full = mt_ui::terminal::grid_size_for_area(&self.style, area, window);
+        let undocked = (full.screen_lines as u16, full.columns as u16);
+        if self.session.set_undocked_size(Some(undocked)) {
+            let now = self.session.emulator().term_size();
+            self.schedule_pty_resize(now.screen_lines as u16, now.columns as u16, cx);
+        }
+    }
+}
+
+fn files_dock_probe(pane: gpui::WeakEntity<TerminalPane>) -> impl IntoElement {
+    gpui::canvas(
+        move |bounds, window, cx| {
+            let _ = pane.update(cx, |pane, cx| pane.note_dock_bounds(bounds, window, cx));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 fn ssh_activity_probe(view: Entity<SshActivityView>) -> impl IntoElement {
@@ -1558,9 +1664,12 @@ impl Render for TerminalPane {
         let exit_bar = (dead.exited && !remote).then(|| self.render_exit_bar(dead.exit_code, cx));
         let ssh_has_records = self.ssh_activity.read(cx).has_records();
         let search_bar = self.render_search_bar(window, cx);
+        let (files_open, files) = self.render_files(window, cx);
 
-        div()
-            .size_full()
+        let terminal = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
             .relative()
             .flex()
             .flex_col()
@@ -1591,7 +1700,12 @@ impl Render for TerminalPane {
                     .flex_1()
                     .min_h(px(0.0))
                     .relative()
-                    .child(div().size_full().p(px(8.0)).child(self.view.clone()))
+                    .child(
+                        div()
+                            .size_full()
+                            .p(px(TERMINAL_PAD))
+                            .child(self.view.clone()),
+                    )
                     .children(scroll_button),
             )
             .children(exit_bar)
@@ -1628,6 +1742,32 @@ impl Render for TerminalPane {
                         .text_color(crate::ui::color_error())
                         .child(crate::i18n::t("paneGroup", "shellExited")),
                 )
+            });
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .child(terminal)
+            .children(files)
+            .when(files_open, |el| {
+                let pty_id = self.session.pty_id();
+                el.child(files_dock_probe(cx.weak_entity()))
+                    .on_drag_move(cx.listener(
+                        move |_, event: &gpui::DragMoveEvent<DragFilesDivider>, _, cx| {
+                            // 每个终端都会收到,只认自己那条
+                            if event.drag(cx).0 != pty_id {
+                                return;
+                            }
+                            let bounds = event.bounds;
+                            if crate::ssh_files::drag_divider(
+                                bounds.left().into(),
+                                bounds.size.width.into(),
+                                event.event.position.x.into(),
+                            ) {
+                                cx.notify();
+                            }
+                        },
+                    ))
             })
             .into_any_element()
     }

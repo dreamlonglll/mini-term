@@ -345,7 +345,7 @@ pub(super) fn spawn_tree_op_planned(
     true
 }
 
-fn operation_summary(summary: &mt_remote::FileOperationSummary) -> Option<String> {
+pub(crate) fn operation_summary(summary: &mt_remote::FileOperationSummary) -> Option<String> {
     let mut text = tr!(
         "fileTree",
         "operation.summary",

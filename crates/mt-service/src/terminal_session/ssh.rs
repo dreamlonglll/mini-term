@@ -22,7 +22,7 @@ use mt_remote::{
 };
 use mt_terminal::alacritty_terminal::term::TermMode;
 use mt_terminal::alacritty_terminal::vte::ansi::Handler as _;
-use mt_terminal::{TakeoverSnapshot, TerminalEmulator};
+use mt_terminal::{TakeoverSnapshot, TermSize, TerminalEmulator};
 use parking_lot::Mutex;
 
 use crate::notify::ToastKind;
@@ -762,6 +762,7 @@ impl TerminalSession {
             let Some(mut takeover) = inner.takeover.take_if(|t| t.slot.id == id) else {
                 return;
             };
+            let undocked = inner.undocked_size.take();
             if let TakeoverStage::Active { snapshot } = &mut takeover.stage
                 && let Some(snapshot) = snapshot.take()
             {
@@ -771,6 +772,11 @@ impl TerminalSession {
                 }
                 // 收场那一行接在远端内容末尾,断开后留在屏上、本地提示符紧跟其后
                 self.show_line(&line);
+                // 旁边的 SSH 面板随会话一起收起:先回到没有面板的尺寸,本地屏幕原样还回去
+                if let Some((rows, cols)) = undocked {
+                    self.emulator
+                        .resize(TermSize::new(cols as usize, rows as usize));
+                }
                 self.emulator.end_takeover(*snapshot);
                 // 标题还原成接管前的:经 Term 设,之后 `set_options` 重发的也是它
                 let saved = takeover.saved_title.take();
@@ -1171,6 +1177,174 @@ mod tests {
         assert_eq!(visible[lost - 1], "root@h:~# vim", "{visible:?}");
         assert!(visible[lost + 1].starts_with("local $"), "{visible:?}");
         assert_eq!(at("~ VIM"), None, "{visible:?}");
+    }
+
+    /// 右侧开着文件面板:会话期间终端窄一截,本地 PTY 却一直按「面板收起后」的尺寸;收场时
+    /// grid 先回到那个尺寸再还原 —— 本地屏幕没跟着窄过,长行不折、提示符还在原来那一行。
+    #[test]
+    fn 旁边开着文件面板时收场回到没有面板的尺寸() {
+        let h = starting_session(9105);
+        let s = &h.session;
+        let full = s.emulator.term_size();
+        let (rows, cols) = (full.screen_lines as u16, full.columns as u16);
+        let long = "x".repeat(full.columns - 4);
+        s.show(format!("\r\n{long}\r\nlocal $ ").as_bytes());
+        s.request_takeover(conn()).expect("准入");
+        let id = takeover_id(s);
+        assert!(s.quiesce_base_for_takeover(id));
+        drop(s.switch_to_takeover(id).expect("还在等首屏"));
+
+        assert!(s.set_undocked_size(Some((rows, cols))));
+        assert!(!s.set_undocked_size(Some((rows, cols))), "没变就不用再下");
+        s.emulator
+            .resize(TermSize::new(full.columns / 2, full.screen_lines));
+        assert_eq!(s.inner.lock().base_size(rows, cols / 2), (rows, cols));
+
+        s.finish_takeover(id, TakeoverEnd::Disconnected("closed".into()));
+        assert_eq!(s.emulator.term_size(), full);
+        let visible = s.emulator.visible_lines();
+        assert!(visible.iter().any(|line| line == "closed"), "{visible:?}");
+        assert!(
+            s.current_line()
+                .is_some_and(|line| line.starts_with("local $")),
+            "{:?}",
+            s.current_line()
+        );
+        assert!(
+            s.emulator.buffer_text().lines().any(|line| line == long),
+            "本地的长行不该被折断"
+        );
+        assert_eq!(
+            s.inner.lock().base_size(rows, cols / 2),
+            (rows, cols / 2),
+            "会话收场之后基底照旧跟着终端走"
+        );
+    }
+
+    /// 反复看到 `done` 成立为止;超时把屏幕一起报出来。
+    #[cfg(windows)]
+    fn wait_until(s: &TerminalSession, what: &str, done: impl Fn(&[String]) -> bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let visible = s.emulator.visible_lines();
+            if done(&visible) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "等不到「{what}」: {visible:#?}");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
+    /// 真 ConPTY + 真 PowerShell:会话期间文件面板把终端挤窄、又拖宽过一次,断开之后在本地敲命令,
+    /// 回显与输出落在该在的行上。ConPTY 按绝对行号画,它的屏幕与 grid 只要各自重排过一次,这里就会
+    /// 叠行 / 错行。
+    ///
+    /// 接管停在「正在连接」(对端只收不答),不碰 known_hosts。`MT_SMOKE_CONPTY_DIR` 指到含
+    /// `portable-conpty` 的目录就用便携 ConPTY 跑。
+    #[cfg(windows)]
+    #[test]
+    fn 文件面板开合之后本地提示符还在原来那一行() {
+        if let Some(dir) = std::env::var_os("MT_SMOKE_CONPTY_DIR") {
+            println!("{:?}", mt_pty::conpty::initialize(dir.as_ref()));
+        }
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (rows, cols) = (24u16, 110u16);
+        let (session, _events) = TerminalSession::start(SessionConfig {
+            pty_id: 9106,
+            start: SessionStart::Pty(Box::new(move || {
+                Ok(crate::terminal_session::PreparedLaunch {
+                    spec: mt_pty::PtySpawn {
+                        program: "powershell.exe".into(),
+                        args: vec!["-NoLogo".into(), "-NoProfile".into()],
+                        cwd: Some("C:\\".into()),
+                        env: Vec::new(),
+                        rows,
+                        cols,
+                    },
+                    ssh_password: None,
+                    resume_cwd: None,
+                })
+            })),
+            user_env: Vec::new(),
+            scrollback: 1000,
+            remote: false,
+            palette: TerminalPalette::default(),
+            osc52_write: false,
+            osc52_read: false,
+            ai: AiBridge::for_git_test(std::env::temp_dir()),
+        });
+        let h = Harness {
+            session,
+            _release: std::sync::mpsc::channel().0,
+        };
+        let s = &h.session;
+        let resize = |cols: u16| {
+            s.emulator
+                .resize(TermSize::new(cols as usize, rows as usize));
+            s.apply_pty_resize(rows, cols);
+        };
+        resize(cols);
+        let last = |lines: &[String]| {
+            lines
+                .iter()
+                .rfind(|line| !line.is_empty())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let at_prompt = |lines: &[String]| last(lines).trim_end() == "PS C:\\>";
+        wait_until(s, "首个提示符", at_prompt);
+        // 顶满一屏还有回看,其中有比窄终端宽的长行:拖窄再拖宽最容易出岔子的样子
+        s.write(b"1..40 | % { \"$_ \" + 'x' * 90 }; 'local' + '-done'\r");
+        wait_until(s, "本地输出", |lines| {
+            at_prompt(lines) && lines.iter().any(|line| line == "local-done")
+        });
+        let before = s.emulator.buffer_text();
+
+        let mut target = conn();
+        target.port = silent.local_addr().unwrap().port();
+        s.request_takeover(target).expect("准入");
+        wait_until(s, "接管开始", |lines| {
+            lines.iter().any(|line| line.starts_with("Connecting to"))
+        });
+        s.set_undocked_size(Some((rows, cols)));
+        resize(60);
+        s.show(b"remote one\r\nremote two\r\n");
+        resize(75);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        s.disconnect_takeover();
+        assert_eq!(s.emulator.term_size().columns, cols as usize);
+        assert!(!s.set_undocked_size(None), "收场时已经撤掉了");
+        // 拖动时排着的那次 resize 这时才到点:按终端此刻的尺寸下
+        s.apply_pty_resize(rows, cols);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            s.emulator
+                .buffer_text()
+                .contains(before.trim_end().rsplit_once('\n').unwrap().0),
+            "本地屏幕原样还回来了"
+        );
+
+        s.write(b"'after' + '-ssh'\r");
+        wait_until(s, "断开后的命令", |lines| {
+            at_prompt(lines) && lines.iter().any(|line| line == "after-ssh")
+        });
+        let visible = s.emulator.visible_lines();
+        let typed = visible
+            .iter()
+            .position(|line| line == "PS C:\\> 'after' + '-ssh'")
+            .unwrap_or_else(|| panic!("敲的那一行被别的内容盖了: {visible:#?}"));
+        assert!(
+            visible[typed - 1].contains("cancelled"),
+            "提示符紧跟在收场那一行下面: {visible:#?}"
+        );
+        assert_eq!(visible[typed + 1], "after-ssh", "{visible:#?}");
+        assert_eq!(visible[typed + 2].trim_end(), "PS C:\\>", "{visible:#?}");
+        assert!(
+            s.current_line()
+                .is_some_and(|line| line.trim_end() == "PS C:\\>"),
+            "{:?}",
+            s.current_line()
+        );
     }
 
     #[test]

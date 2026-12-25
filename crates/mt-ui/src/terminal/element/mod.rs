@@ -112,6 +112,31 @@ use crate::theme_bridge::BackgroundArt;
 const MAX_COLUMNS: usize = 1024;
 const MAX_LINES: usize = 512;
 
+/// cell 宽度 = 主字体 'M' 的 advance,**不取整**(理由见 `prepaint`)。
+fn cell_width(window: &Window, font_id: FontId, font_size: Pixels) -> Pixels {
+    window
+        .text_system()
+        .advance(font_id, font_size, 'M')
+        .map(|s| s.width)
+        .unwrap_or_else(|_| px(f(font_size) * 0.6))
+}
+
+/// `area` 这么大的终端区摆得下多少列 / 行。
+fn grid_size(area: Size<Pixels>, cell: Size<Pixels>) -> TermSize {
+    TermSize::new(
+        ((f(area.width) / f(cell.width).max(1.0)).floor() as usize).clamp(2, MAX_COLUMNS),
+        ((f(area.height) / f(cell.height).max(1.0)).floor() as usize).clamp(1, MAX_LINES),
+    )
+}
+
+/// 终端区**假如**有 `area` 这么大,grid 会是多少列 / 行。与 [`TerminalElement`] 自己排版用的是
+/// 同一套算法,给宿主预先算「旁边的面板收起之后」的尺寸用。
+pub fn grid_size_for_area(style: &TerminalStyle, area: Size<Pixels>, window: &Window) -> TermSize {
+    let font_id = VariantFonts::resolve(window, &style.font()).id(false, false);
+    let width = cell_width(window, font_id, style.font_size);
+    grid_size(area, size(width, style.line_height_px()))
+}
+
 /// 6px 的滚动条精确命中太难点,左右各放宽 3px(与原生滚动条的手感一致)。
 const GRAB_SLACK: Pixels = px(3.0);
 
@@ -763,11 +788,7 @@ impl Element for TerminalElement {
         let font_id = variant_fonts.id(false, false);
         // cell 宽度 = 主字体 'M' 的 advance。**不取整** —— 一取整就与字形的自然
         // 步进对不上,合并绘制的那条快路就失去「天生落在列格上」的前提。
-        let cell_width = window
-            .text_system()
-            .advance(font_id, font_size, 'M')
-            .map(|s| s.width)
-            .unwrap_or_else(|_| px(f(font_size) * 0.6));
+        let cell_width = cell_width(window, font_id, font_size);
         let line_height = self.style.line_height_px();
         let cell_size = size(cell_width, line_height);
         report_metrics_once(
@@ -791,18 +812,14 @@ impl Element for TerminalElement {
             let cur = self.emulator.term_size();
             (cur.columns, cur.screen_lines)
         } else {
-            let columns = ((f(bounds.size.width) / f(cell_width).max(1.0)).floor() as usize)
-                .clamp(2, MAX_COLUMNS);
-            let screen_lines = ((f(bounds.size.height) / f(line_height).max(1.0)).floor() as usize)
-                .clamp(1, MAX_LINES);
-            let target = TermSize::new(columns, screen_lines);
+            let target = grid_size(bounds.size, cell_size);
             if self.emulator.term_size() != target {
                 self.emulator.resize(target);
                 if let Some(cb) = self.on_grid_resize.clone() {
                     cb(target, window, cx);
                 }
             }
-            (columns, screen_lines)
+            (target.columns, target.screen_lines)
         };
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);

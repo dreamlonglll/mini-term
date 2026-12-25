@@ -221,6 +221,12 @@ impl DocumentSource {
         matches!(self, Self::Remote { .. })
     }
 
+    /// 内容来自服务器、不可信:远程项目的文件,或 SSH 文件面板取回本机的预览副本。HTML 只看源码,
+    /// Markdown 先清洗、图片点了才加载。
+    pub(crate) fn is_untrusted(&self) -> bool {
+        self.is_remote() || crate::ssh_files::preview_origin(self.path()).is_some()
+    }
+
     /// 项目外的本地文件(只读打开)。
     pub fn is_external(&self) -> bool {
         matches!(self, Self::Local { external: true, .. })
@@ -306,8 +312,8 @@ pub fn can_edit(is_img: bool, result: Option<&FileContentResult>) -> bool {
     !is_img && matches!(result, Some(r) if !r.is_binary && !r.too_large)
 }
 
-fn supports_rich_preview(is_remote: bool, path: &str) -> bool {
-    is_markdown_file(path) || (!is_remote && is_html_file(path))
+fn supports_rich_preview(is_untrusted: bool, path: &str) -> bool {
+    is_markdown_file(path) || (!is_untrusted && is_html_file(path))
 }
 
 /// 上限可调的文件类型:HTML / Markdown(预览要整份读进来)与不做语法高亮的纯文本
@@ -315,6 +321,11 @@ fn supports_rich_preview(is_remote: bool, path: &str) -> bool {
 /// 远程 HTML 只走源码,同样按它。文件页与 Git diff(本地仓库)共用这一条判定。
 fn has_adjustable_size_limit(path: &str) -> bool {
     is_markdown_file(path) || is_html_file(path) || is_plain_text_file(path)
+}
+
+/// 图片 / PDF / Office:不读成文本,整份交给各自的画法。
+pub(crate) fn is_media_file(path: &str) -> bool {
+    is_image_file(path) || is_pdf_file(path) || is_office_file(path)
 }
 
 /// 这份文件读写用的大小上限:可调类型按设置里的值(不低于缺省的 1 MB),
@@ -785,7 +796,7 @@ impl FileViewer {
     /// 「用浏览器打开」,把真效果的出口摆明,比只给一屏源码有用。
     fn has_preview_toggle(&self) -> bool {
         let path = self.path_str();
-        supports_rich_preview(self.source.is_remote(), &path)
+        supports_rich_preview(self.source.is_untrusted(), &path)
             && can_edit(self.renders_local_image(), self.doc.result())
     }
 
@@ -1720,7 +1731,7 @@ impl FileViewer {
     fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.file_name();
         let path = self.path_str();
-        let is_html = !self.source.is_remote() && is_html_file(&path);
+        let is_html = !self.source.is_untrusted() && is_html_file(&path);
         // PDF 与 Office 文档常驻「使用默认工具打开」(内嵌的都是只读预览)
         let opens_externally = !self.source.is_remote() && (is_pdf_file(&path) || self.is_office());
         // 「目录」开关只在 markdown 预览态、且标题够数时出现
@@ -1795,7 +1806,11 @@ impl FileViewer {
                             .text_size(ui::font_px(12.0))
                             .text_color(ui::text_muted())
                             .truncate()
-                            .child(path),
+                            // 远端文件的预览副本:写它在服务器上的位置,不写本机那条临时路径
+                            .child(
+                                crate::ssh_files::preview_origin(self.source.path())
+                                    .unwrap_or(path),
+                            ),
                     ),
             )
             .child(

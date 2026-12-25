@@ -23,6 +23,7 @@ use russh_sftp::client::SftpSession;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::pool::{CachedSession, SftpTransferError};
+use crate::shell::ShellSftp;
 
 /// 只读路径的分块缓冲。比 upload/download 的 8KB 大:russh-sftp 的 `File`
 /// 会按服务器通告的 max read 长度(OpenSSH 通常 64KB)切请求,大缓冲能减少
@@ -166,7 +167,8 @@ fn verify_stale_editor_backup_cleanup(
 /// (或直接 drop,底层 channel 随之关闭,close 只是显式礼貌收尾)。
 pub struct SftpHandle {
     sftp: SftpSession,
-    _lease: SftpLease,
+    /// 池里的会话要占着 lease;终端 shell 那条连接的寿命归终端管,没有这一项。
+    _lease: Option<SftpLease>,
 }
 
 struct SftpLease(Arc<CachedSession>);
@@ -198,8 +200,26 @@ impl SftpHandle {
         sftp.set_timeout(request_timeout.as_secs().max(1));
         Ok(Self {
             sftp,
-            _lease: lease,
+            _lease: Some(lease),
         })
+    }
+
+    /// 在终端 shell 自己那条连接上开(见 [`crate::shell::ShellSession::sftp`]):不经会话池、
+    /// 不再认证。错误分类同 [`Self::open_on_session`];开 channel 与握手也按 `request_timeout` 等 ——
+    /// 链路正卡着时,握手默认的 10s 不够,而这条连接又没有「换一条重来」可言。
+    pub async fn open_on_shell(
+        shell: &ShellSftp,
+        request_timeout: Duration,
+    ) -> Result<Self, SftpTransferError> {
+        let stream = shell.open_sftp_stream(request_timeout).await?;
+        let config = russh_sftp::client::Config {
+            request_timeout_secs: request_timeout.as_secs().max(1),
+            ..Default::default()
+        };
+        let sftp = SftpSession::new_with_config(stream, config)
+            .await
+            .map_err(|e| SftpTransferError::Transport(format!("sftp handshake failed: {e}")))?;
+        Ok(Self { sftp, _lease: None })
     }
 
     /// 列目录。过滤 `.` / `..`;symlink 不解引用(`is_dir` 只反映条目自身类型)。

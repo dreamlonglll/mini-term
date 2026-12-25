@@ -5811,6 +5811,7 @@ dependencies = [
  "mt-pty",
  "mt-secret",
  "mt-ssh",
+ "russh-sftp",
  "serde",
  "serde_json",
  "sha2 0.11.0",

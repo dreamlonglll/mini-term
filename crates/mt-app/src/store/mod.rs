@@ -563,6 +563,16 @@ impl AppStore {
         self.terminals.get(&pty_id)
     }
 
+    /// 某个 pane 的终端视图(pane 属于哪个项目都行)。
+    pub fn terminal_of_pane(&self, pane_id: &str) -> Option<&Entity<TerminalPane>> {
+        let pty_id = self
+            .project_states
+            .values()
+            .find_map(|state| state.pane(pane_id))?
+            .pty_id?;
+        self.terminal(pty_id)
+    }
+
     /// 进程退出时终止全部后端终端会话与 GUI Agent 会话，避免残留子进程或 SSH 连接。
     pub fn shutdown_all_sessions(&mut self) {
         self.session_pumps.clear();

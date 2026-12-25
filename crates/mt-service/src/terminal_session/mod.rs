@@ -320,6 +320,7 @@ struct SessionInner {
     pub(super) pending_osc_title: Option<Option<String>>,
     pub(super) osc_title_timer: Option<AbortOnDrop>,
     pub(super) pending_pty_size: Option<(u16, u16)>,
+    pub(super) undocked_size: Option<(u16, u16)>,
     pub(super) pty_resize_timer: Option<AbortOnDrop>,
     pub(super) sync_release_armed: bool,
     pub(super) sync_release_timer: Option<AbortOnDrop>,
@@ -446,6 +447,7 @@ impl TerminalSession {
                 pending_osc_title: None,
                 osc_title_timer: None,
                 pending_pty_size: None,
+                undocked_size: None,
                 pty_resize_timer: None,
                 sync_release_armed: false,
                 sync_release_timer: None,
@@ -583,6 +585,44 @@ impl TerminalSession {
         self.inner.lock().takeover.is_some()
     }
 
+    /// 右键「SSH 连接」（内置客户端）正连着的那条会话的代号；没有、还没连上为 `None`。
+    /// 每次连接都是新的一个，界面据此认出「换了一条连接」。
+    pub fn takeover_link(&self) -> Option<u64> {
+        let inner = self.inner.lock();
+        (inner.takeover_state() == Some(TakeoverState::Running))
+            .then(|| inner.takeover.as_ref().map(|takeover| takeover.slot.id))
+            .flatten()
+    }
+
+    /// 那条会话上的文件服务：走终端已经登录好的同一条连接，不再登录一次。
+    pub fn takeover_files(&self) -> Option<mt_remote::TerminalFiles> {
+        let inner = self.inner.lock();
+        let takeover = inner.takeover.as_ref()?;
+        let shell = takeover.slot.link.session()?;
+        Some(mt_remote::TerminalFiles::on_shell(
+            takeover.conn.clone(),
+            &shell.0,
+        ))
+    }
+
+    /// 系统 OpenSSH 那条路（右键连接敲进本地 shell 的 `ssh`）此刻连着的连接名。
+    pub fn quick_ssh_connected(&self) -> Option<String> {
+        self.quick_ssh.lock().connected_name().map(str::to_string)
+    }
+
+    /// 终端旁边摆着只属于 SSH 会话的面板时，告诉会话「面板收起后」终端有多大；没有面板给
+    /// `None`。返回值变了没有。
+    ///
+    /// 面板随会话出现、随会话消失，而本地 shell 只在会话之外才看得见 —— 它的屏幕不该跟着
+    /// 窄一次又宽一次（ConPTY 与 grid 各按各的规则重排，来回一趟本地提示符就画到错的行上）。
+    /// 所以会话期间本地 PTY 一直按这个尺寸，收场时先把 grid 调回来再还原本地屏幕。
+    pub fn set_undocked_size(&self, size: Option<(u16, u16)>) -> bool {
+        let mut inner = self.inner.lock();
+        let changed = inner.undocked_size != size;
+        inner.undocked_size = size;
+        changed
+    }
+
     pub fn base_connecting(&self) -> bool {
         matches!(
             &self.inner.lock().base,
@@ -635,7 +675,8 @@ impl TerminalSession {
     pub fn apply_pty_resize(&self, rows: u16, cols: u16) {
         let resized = {
             let mut inner = self.inner.lock();
-            let mut resized = !inner.exited && inner.resize_base(self.pty_id, rows, cols);
+            let (base_rows, base_cols) = inner.base_size(rows, cols);
+            let mut resized = !inner.exited && inner.resize_base(self.pty_id, base_rows, base_cols);
             if let Some(takeover) = inner.takeover.as_mut() {
                 match takeover.slot.link.resize(rows, cols) {
                     Ok(true) => resized = true,
@@ -1339,6 +1380,15 @@ impl SessionInner {
                 LinkPhase::Running if !self.exited => BaseState::Running,
                 _ => BaseState::Dead,
             },
+        }
+    }
+
+    /// 终端现在是 `rows` × `cols` 时，基底该是多大：接管期间旁边摆着面板的话，按面板收起后的
+    /// 尺寸（见 [`TerminalSession::set_undocked_size`]），其余时候就是终端的尺寸。
+    pub(super) fn base_size(&self, rows: u16, cols: u16) -> (u16, u16) {
+        match (&self.takeover, self.undocked_size) {
+            (Some(_), Some(undocked)) => undocked,
+            _ => (rows, cols),
         }
     }
 

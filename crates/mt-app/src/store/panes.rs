@@ -1244,7 +1244,10 @@ impl AppStore {
             SessionEvent::Title(title) => self.set_pane_osc_title_by_pty(pty_id, title, cx),
             SessionEvent::ResumeCwd(found) => self.apply_resume_cwd(pty_id, &found, cx),
             SessionEvent::SshConnected(name) => {
-                self.set_pane_ssh_connected_by_pty(pty_id, name, cx)
+                self.set_pane_ssh_connected_by_pty(pty_id, name, cx);
+                if let Some(terminal) = self.terminals.get(&pty_id) {
+                    terminal.update(cx, |pane, cx| pane.on_ssh_link_changed(cx));
+                }
             }
             SessionEvent::TakeoverToast { kind, message } => {
                 let (project_id, project_name) = self

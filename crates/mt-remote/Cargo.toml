@@ -53,6 +53,9 @@ zeroize = "1"
 # (`shell_link` / `line_input`),把「pane 胶水 + 真 shell 通道」放在不依赖 GPUI 的这一层跑。
 # 只是 dev 依赖:mt-app-core 本身不依赖 mt-remote(分层测试守着),不成环。
 mt-app-core.workspace = true
+# 文件面板服务的集成测试(tests/terminal_files.rs)要一个进程内 SFTP 服务器。mt-ssh 的生产依赖里
+# 就是这一份,不多拉版本。
+russh-sftp = "2.3.0"
 
 # 本 crate 没有 unsafe,也不该有:要碰系统调用就放进已经带 unsafe 的封装层
 # (mt-pty / mt-secret / mt-project / mt-app),这里只调它们的安全接口。

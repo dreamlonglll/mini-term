@@ -171,6 +171,7 @@ use git_refresh::{GitRefreshPlan, RepoSigs};
 
 use menu::{FileMenuAction, background_menu, file_menu, row_key_action_available};
 use move_to::MoveSource;
+pub(crate) use ops::operation_summary;
 use ops::{
     EntryTarget, confirm_delete_entry, confirm_move, rename_entry_prompt, start_download,
     start_external_drop,

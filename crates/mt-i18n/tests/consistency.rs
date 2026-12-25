@@ -414,7 +414,7 @@ use mt_i18n::{
 /// 2583 → 2591：B4 草稿与附件对齐 orca —— 长粘贴 pill `pastedTextPill` / `pasteNotSaved` /
 /// `pasteNotSavedTip`、附件筛选 `attach{TooMany,Unreadable,TooLarge}`、拖放遮罩副标题
 /// `dropFilesOverlayHint`、粘贴图片名 `pastedImageName`（+8；`dropFilesOverlay` 改文案）。
-const EXPECTED_NAMESPACES: usize = 40;
+const EXPECTED_NAMESPACES: usize = 41;
 /// 合入 B4 E2E 修复（`modeFullAccessNotLaunched`，+1）与 B5（+23）：2591 → 2615；B6（+39）→ 2654；
 /// B5 E2E 修复（`modeFullAccessWithdrawn`、`hostEffortNoLevels`，+2）→ 2656；
 /// B7（Goal、异步提问、侧聊、提示建议、数学公式，+33）→ 2689；
@@ -468,7 +468,9 @@ const EXPECTED_NAMESPACES: usize = 40;
 /// 与 `projectList.workingEmpty.{title,hint,showAll}`（+7）→ 2745。
 /// 文件页保存前核对磁盘，被外部改过就不写：提示条的 `fileViewer.saveBlockedByChange`（+1）→ 2746。
 /// 同一个数据目录只许一个实例：叫不出已开窗口时的系统提示框 `app.instanceUnreachable`（+1）→ 2747。
-const EXPECTED_ENTRIES_PER_LANG: usize = 2747;
+/// 终端右侧的 SSH 文件面板（40 → 41 个命名空间）：新增 `sshFiles` 命名空间 28 条，
+/// 上传 / 下载 / 同名冲突复用 `fileTree` 的（+28）→ 2775。
+const EXPECTED_ENTRIES_PER_LANG: usize = 2775;
 /// TS 侧 `locales/index.ts` 收编的全部命名空间，手抄一份放这里做交叉验证 ——
 /// 只信生成器的话，「某个 ns 文件整体没被读到」这种错会一起漏过去。
 const TS_NAMESPACES: &[&str] = &[
@@ -502,6 +504,7 @@ const TS_NAMESPACES: &[&str] = &[
     "sessionViewer",
     "settings",
     "sshActivity",
+    "sshFiles",
     "sshAssoc",
     "sshModal",
     "terminal",

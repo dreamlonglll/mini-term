@@ -1,5 +1,5 @@
 //! SFTP 传输端到端测试:进程内 russh 服务器 + 内存文件系统的 SFTP 子系统,对本 crate 的
-//! `run_sftp_download_on_session` / `run_sftp_upload_on_session`。
+//! `run_sftp_download_on_session` / `run_sftp_upload_on_session` 与终端文件面板用的 `SftpChannel`。
 //!
 //! 只连 127.0.0.1 上本测试自己起的服务器;known_hosts 在临时目录里,不展开 `~`、
 //! 不连 ssh-agent([`SshClientEnv::isolated`]);密码用明文(`mt_secret::reveal_global`
@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 
 use mt_core::SshConnection;
 use mt_ssh::russh;
-use mt_ssh::{CachedSession, PoolConfig, SftpTransferError, SshClientEnv, SshPool};
+use mt_ssh::{
+    CachedSession, PoolConfig, SftpChannel, SftpNodeKind, SftpTransferError, ShellConfig,
+    ShellRequest, ShellSession, SshClientEnv, SshPool, TransferMonitor,
+};
 use russh::keys::PrivateKey;
 use russh::server::{self, Auth, Msg, Session};
 use russh::{Channel, ChannelId, MethodKind, MethodSet};
@@ -28,8 +31,9 @@ use russh_sftp::protocol::{
     Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status,
     StatusCode, Version,
 };
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 
 static UNIQUE: AtomicUsize = AtomicUsize::new(0);
@@ -421,6 +425,8 @@ struct SftpHandler {
     config: SftpConfig,
     shared: Arc<Shared>,
     handles: HashMap<String, OpenFile>,
+    /// 打开着的目录:句柄 → 还没交出去的条目(`None` = 已经交完,下一次回 EOF)。
+    dirs: HashMap<String, Option<Vec<File>>>,
     next_handle: u64,
 }
 
@@ -588,7 +594,9 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-        self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        if self.dirs.remove(&handle).is_none() {
+            self.handles.remove(&handle).ok_or(StatusCode::Failure)?;
+        }
         Ok(ok(id))
     }
 
@@ -655,6 +663,37 @@ impl russh_sftp::server::Handler for SftpHandler {
             inode.mode &= !0o6000;
         }
         Ok(ok(id))
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        let files = {
+            let fs = self.fs();
+            let path = fs.resolve(HOME, &path, true, false, 0)?;
+            if fs.node(&path).ok_or(StatusCode::NoSuchFile)?.kind != Kind::Dir {
+                return Err(StatusCode::Failure);
+            }
+            fs.names(&path)
+                .into_iter()
+                .map(|name| {
+                    let attrs = fs.node(&join(&path, &name)).unwrap().attrs();
+                    File::new(name, attrs)
+                })
+                .collect()
+        };
+        self.next_handle += 1;
+        let handle = format!("d{}", self.next_handle);
+        self.dirs.insert(handle.clone(), Some(files));
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+        let files = self
+            .dirs
+            .get_mut(&handle)
+            .ok_or(StatusCode::Failure)?
+            .take()
+            .ok_or(StatusCode::Eof)?;
+        Ok(Name { id, files })
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
@@ -898,6 +937,7 @@ impl server::Handler for SshHandler {
                     config: self.config.clone(),
                     shared: self.shared.clone(),
                     handles: HashMap::new(),
+                    dirs: HashMap::new(),
                     next_handle: 0,
                 };
                 serve_sftp(
@@ -909,6 +949,44 @@ impl server::Handler for SshHandler {
                 .await;
             }
             _ => session.channel_failure(channel_id)?,
+        }
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _cols: u32,
+        _rows: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, b"$ ".to_vec())?;
+        Ok(())
+    }
+
+    /// 键入的原样回显(走子系统的 channel 已经从表里拿走,不归这里管)。
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.channels.contains_key(&channel) {
+            session.data(channel, data.to_vec())?;
         }
         Ok(())
     }
@@ -2166,4 +2244,394 @@ async fn double_slash_remote_paths_work_like_single_slash_ones() {
         b"via double slash"
     );
     client.pool.shutdown().await;
+}
+
+// ============================================================================
+// 终端 shell 那条连接上的 SFTP(`ShellSession::sftp`)
+// ============================================================================
+
+/// 开一个终端 shell(照右键「SSH 连接」的样子:登录 shell + pty)。
+async fn open_terminal(server: &TestServer, dir: &TempDir) -> ShellSession {
+    open_terminal_at(server.port, dir, |_: &[u8]| {}).await
+}
+
+async fn open_terminal_at(
+    port: u16,
+    dir: &TempDir,
+    on_output: impl FnMut(&[u8]) + Send + 'static,
+) -> ShellSession {
+    let conn = SshConnection {
+        id: "terminal".into(),
+        name: "terminal".into(),
+        host: "127.0.0.1".into(),
+        port,
+        user: "u".into(),
+        password: Some("pw".into()),
+        identity_file: None,
+        group: None,
+        use_system_ssh: false,
+        extra: Default::default(),
+    };
+    let known_hosts = dir.path("known_hosts");
+    let key = ed25519(201).public_key().to_openssh().unwrap();
+    std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {key}\n")).unwrap();
+    let request = ShellRequest {
+        term: "xterm-256color".into(),
+        cols: 80,
+        rows: 24,
+        command: None,
+        env: Vec::new(),
+    };
+    let (prompts, _asked) = mpsc::unbounded_channel();
+    let (env, config) = (SshClientEnv::isolated(known_hosts), ShellConfig::default());
+    let opening = mt_ssh::open_shell(&conn, &env, &config, request, prompts, on_output, |_| {});
+    tokio::time::timeout(Duration::from_secs(20), opening)
+        .await
+        .expect("opening the shell must not hang")
+        .expect("the shell opens")
+}
+
+/// 列目录 + 软链各跟随一次:指向目录 / 文件的给出目标类型,悬空的没有。整段只有终端那一条
+/// TCP 连接 —— 列目录另开的是 channel,没有第二次登录。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_sftp_lists_a_directory_and_resolves_its_symlinks() {
+    let server = TestServer::start(SftpConfig::default()).await;
+    server.put_dir("/home/u/site");
+    server.put_file("/home/u/site/app.conf", b"listen 80;", 0o640, UID, GID);
+    server.put_dir("/home/u/site/logs");
+    server.put_symlink("/home/u/site/current", "/home/u/site/logs");
+    server.put_symlink("/home/u/site/link.conf", "app.conf");
+    server.put_symlink("/home/u/site/broken", "/nowhere");
+    let dir = TempDir::new("terminal-list");
+    let shell = open_terminal(&server, &dir).await;
+
+    let sftp = SftpChannel::open_on_shell(&shell.sftp(), TRANSFER_TIMEOUT)
+        .await
+        .unwrap();
+    // 相对路径按登录用户的 home;返回的是规范化后的绝对路径
+    let (path, entries) = sftp.list_dir("site/../site/").await.unwrap();
+    assert_eq!(path, "/home/u/site");
+    let mut listed: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.name.as_str(),
+                entry.is_symlink,
+                entry.kind,
+                entry.size,
+            )
+        })
+        .collect();
+    listed.sort_by_key(|entry| entry.0);
+    use SftpNodeKind::{Directory, File, Symlink};
+    assert_eq!(
+        listed,
+        [
+            ("app.conf", false, File, Some(10)),
+            ("broken", true, Symlink, Some("/nowhere".len() as u64)),
+            ("current", true, Directory, Some(0)),
+            ("link.conf", true, File, Some(10)),
+            ("logs", false, Directory, Some(0)),
+        ]
+    );
+    let target = sftp.stat("/home/u/site/link.conf").await.unwrap();
+    assert_eq!(target, (File, Some(10)));
+    let error = sftp.list_dir("/home/u/site/app.conf").await.unwrap_err();
+    assert!(error.message().contains("is not a directory"), "{error}");
+    let error = sftp.list_dir("/nowhere").await.unwrap_err();
+    assert!(!error.is_transport() && !error.is_timeout(), "{error}");
+    assert_eq!(
+        server.stats().channel_opens.load(Ordering::SeqCst),
+        2,
+        "终端一个 channel + SFTP 一个"
+    );
+}
+
+/// 只读打开:读完之后服务器上的内容、权限、属主、inode 一样没动,一个写请求都没发过。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_sftp_reads_without_touching_the_remote_file() {
+    let server = TestServer::start(SftpConfig::default()).await;
+    server.put_file("/home/u/secret.conf", b"token = 1\n", 0o644, WWW, WWW);
+    let dir = TempDir::new("terminal-read");
+    let shell = open_terminal(&server, &dir).await;
+    let before = server.node("/home/u/secret.conf").unwrap();
+    let ino = server.ino("/home/u/secret.conf");
+
+    let sftp = SftpChannel::open_on_shell(&shell.sftp(), TRANSFER_TIMEOUT)
+        .await
+        .unwrap();
+    let local = dir.path("copy.conf");
+    let target = local.to_str().unwrap();
+    let monitor = TransferMonitor::default();
+    let fetched = sftp
+        .download("/home/u/secret.conf", target, 10, &monitor)
+        .await;
+    assert_eq!(fetched.unwrap(), Some(10));
+    assert_eq!(monitor.bytes(), 10);
+    assert_eq!(std::fs::read(&local).unwrap(), b"token = 1\n");
+    // 超过上限:作罢,本机原来那一份不动
+    let fetched = sftp
+        .download("/home/u/secret.conf", target, 9, &monitor)
+        .await;
+    assert_eq!(fetched.unwrap(), None);
+    assert_eq!(std::fs::read(&local).unwrap(), b"token = 1\n");
+    let local_files: Vec<_> = dir.names();
+    assert!(
+        !local_files.iter().any(|name| name.contains("partial")),
+        "{local_files:?}"
+    );
+
+    let after = server.node("/home/u/secret.conf").unwrap();
+    assert_eq!(after.kind, before.kind);
+    assert_eq!(
+        (after.mode, after.uid, after.gid),
+        (before.mode, before.uid, before.gid)
+    );
+    assert_eq!(server.ino("/home/u/secret.conf"), ino);
+    assert_eq!(server.stats().writes.load(Ordering::SeqCst), 0);
+    assert!(server.renames().is_empty());
+    assert!(server.stats().created.lock().unwrap().is_empty());
+}
+
+/// 覆盖上传走终端连接时口径与会话池一致:权限保留、软链仍是软链(写的是它指向的文件),
+/// 不留临时文件。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_sftp_overwrite_keeps_mode_and_symlink() {
+    let server = TestServer::start(SftpConfig::default()).await;
+    server.put_file("/home/u/run.sh", b"old", 0o750, UID, GID);
+    server.put_symlink("/home/u/latest", "run.sh");
+    let dir = TempDir::new("terminal-upload");
+    let shell = open_terminal(&server, &dir).await;
+    let local = dir.path("run.sh");
+    std::fs::write(&local, b"#!/bin/sh\necho new\n").unwrap();
+
+    let sftp = SftpChannel::open_on_shell(&shell.sftp(), TRANSFER_TIMEOUT)
+        .await
+        .unwrap();
+    let written = sftp
+        .upload(
+            local.to_str().unwrap(),
+            "/home/u/latest",
+            &TransferMonitor::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 19);
+    assert_eq!(
+        server.data("/home/u/run.sh").unwrap(),
+        b"#!/bin/sh\necho new\n"
+    );
+    assert_eq!(server.node("/home/u/run.sh").unwrap().mode, 0o750);
+    assert_eq!(
+        server.node("/home/u/latest").unwrap().kind,
+        Kind::Symlink("run.sh".into())
+    );
+    assert!(server.leftovers("/home/u").is_empty());
+}
+
+/// 终端收场之后入口作废:再开当场报「会话已结束」,不会挂起。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_sftp_ends_with_the_terminal() {
+    let server = TestServer::start(SftpConfig::default()).await;
+    let dir = TempDir::new("terminal-end");
+    let shell = open_terminal(&server, &dir).await;
+    let sftp = shell.sftp();
+    assert!(!sftp.is_ended());
+    drop(shell);
+    assert!(sftp.is_ended());
+    let opened = tokio::time::timeout(
+        Duration::from_secs(5),
+        SftpChannel::open_on_shell(&sftp, TRANSFER_TIMEOUT),
+    )
+    .await
+    .expect("must not hang");
+    let error = opened.err().expect("the terminal is gone");
+    assert!(error.is_transport());
+    assert!(error.message().contains("has ended"), "{error}");
+}
+
+/// 往返很慢的链路上列目录:规范化路径与打开同时发,几批一起读,软链一起跟 —— 三趟,不是一步一趟。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_sftp_lists_a_directory_in_a_few_round_trips() {
+    const ROUND_TRIP: Duration = Duration::from_millis(200);
+    let server = TestServer::start(SftpConfig {
+        reply_delay: Some(ROUND_TRIP),
+        ..SftpConfig::default()
+    })
+    .await;
+    for path in ["/etc", "/etc/alternatives", "/usr", "/usr/bin"] {
+        server.put_dir(path);
+    }
+    server.put_file("/usr/bin/vim", b"elf", 0o755, 0, 0);
+    for i in 0..60 {
+        server.put_symlink(&format!("/etc/alternatives/tool{i}"), "/usr/bin/vim");
+    }
+    let dir = TempDir::new("terminal-round-trips");
+    let shell = open_terminal(&server, &dir).await;
+    let sftp = SftpChannel::open_on_shell(&shell.sftp(), TRANSFER_TIMEOUT)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let (_, entries) = sftp.list_dir("/etc/alternatives").await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(entries.len(), 60);
+    assert!(entries.iter().all(|entry| entry.size == Some(3)));
+    assert!(took < 5 * ROUND_TRIP, "用了 {took:?}");
+}
+
+/// 传到一半叫停:下载当场返回;上传等服务器把临时文件删掉才返回,目标原样不动。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_sftp_transfers_stop_when_cancelled() {
+    let gate = Arc::new(Semaphore::new(0));
+    let server = TestServer::start(SftpConfig {
+        gate: Some(gate.clone()),
+        ..SftpConfig::default()
+    })
+    .await;
+    let content = pattern(300_000, 5);
+    server.put_file("/home/u/big.bin", &content, 0o644, UID, GID);
+    let dir = TempDir::new("terminal-cancel");
+    let shell = open_terminal(&server, &dir).await;
+    let local = dir.path("big.bin");
+    let open = || async {
+        SftpChannel::open_on_shell(&shell.sftp(), TRANSFER_TIMEOUT)
+            .await
+            .unwrap()
+    };
+
+    let monitor = TransferMonitor::default();
+    let (sftp, target) = (open().await, local.to_str().unwrap().to_string());
+    let watched = monitor.clone();
+    let download = tokio::spawn(async move {
+        sftp.download("/home/u/big.bin", &target, u64::MAX, &watched)
+            .await
+    });
+    wait_until("a read arrived", || {
+        server.stats().reads.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    monitor.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), download).await;
+    let error = stopped.expect("当场停下").unwrap().unwrap_err();
+    assert!(error.message().contains("cancelled"), "{error}");
+    assert_eq!(dir.names(), ["known_hosts"], "没留下半截文件");
+
+    std::fs::write(&local, pattern(300_000, 6)).unwrap();
+    let monitor = TransferMonitor::default();
+    let (sftp, source) = (open().await, local.to_str().unwrap().to_string());
+    let watched = monitor.clone();
+    let upload =
+        tokio::spawn(async move { sftp.upload(&source, "/home/u/big.bin", &watched).await });
+    wait_until("the staging file exists", || {
+        !server.leftovers("/home/u").is_empty()
+    })
+    .await;
+    wait_until("a write arrived", || {
+        server.stats().writes.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    monitor.cancel();
+    gate.add_permits(10_000);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), upload).await;
+    let error = stopped.expect("不挂住").unwrap().unwrap_err();
+    assert!(error.message().contains("cancelled"), "{error}");
+    assert!(server.leftovers("/home/u").is_empty());
+    assert!(server.data("/home/u/big.bin").unwrap() == content);
+}
+
+/// 一条两个方向都限速的链路,接在 `port` 前面;返回它自己的端口。
+async fn throttled(port: u16, bytes_per_sec: f64) -> u16 {
+    async fn pump(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, bytes_per_sec: f64) {
+        let mut buf = [0u8; 4096];
+        let mut due = tokio::time::Instant::now();
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            // 定时器有十几毫秒的误差:欠下的照补,别把误差攒成更低的速度
+            due = due.max(tokio::time::Instant::now() - Duration::from_millis(50))
+                + Duration::from_secs_f64(n as f64 / bytes_per_sec);
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (from_client, to_client) = client.into_split();
+            let (from_server, to_server) = server.into_split();
+            tokio::spawn(pump(from_client, to_server, bytes_per_sec));
+            tokio::spawn(pump(from_server, to_client, bytes_per_sec));
+        }
+    });
+    relay
+}
+
+/// 慢链路(512 KB/s)上传着大文件,同一条连接的终端敲键照样跟手,传输也没因此变慢。固定 1 MiB 在途
+/// 时这里的回显要等 1～2 秒。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typing_stays_responsive_while_a_file_moves_on_a_slow_link() {
+    const BYTES_PER_SEC: f64 = 512.0 * 1024.0;
+    const SIZE: usize = 1536 * 1024;
+    async fn echo_waits(uploading: bool) -> (Duration, Vec<Duration>) {
+        let server = TestServer::start(SftpConfig::default()).await;
+        let content = pattern(SIZE, 3);
+        server.put_file("/home/u/big.bin", &content, 0o644, UID, GID);
+        let dir = TempDir::new(if uploading {
+            "typing-up"
+        } else {
+            "typing-down"
+        });
+        let local = dir.path("big.bin");
+        if uploading {
+            std::fs::write(&local, &content).unwrap();
+        }
+        let port = throttled(server.port, BYTES_PER_SEC).await;
+        let (echoed, mut echo) = mpsc::unbounded_channel();
+        let shell = open_terminal_at(port, &dir, move |_: &[u8]| {
+            let _ = echoed.send(());
+        })
+        .await;
+        let sftp = SftpChannel::open_on_shell(&shell.sftp(), TRANSFER_TIMEOUT)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let transfer = tokio::spawn(async move {
+            let (local, monitor) = (local.to_str().unwrap(), TransferMonitor::default());
+            if uploading {
+                sftp.upload(local, "/home/u/up.bin", &monitor)
+                    .await
+                    .unwrap();
+            } else {
+                let fetched = sftp
+                    .download("/home/u/big.bin", local, u64::MAX, &monitor)
+                    .await;
+                assert_eq!(fetched.unwrap(), Some(SIZE as u64));
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while echo.try_recv().is_ok() {}
+        let mut waits = Vec::new();
+        while !transfer.is_finished() {
+            let typed = Instant::now();
+            shell.write(b"x").unwrap();
+            echo.recv().await.unwrap();
+            waits.push(typed.elapsed());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        transfer.await.unwrap();
+        (started.elapsed(), waits)
+    }
+    let (up, down) = tokio::join!(echo_waits(true), echo_waits(false));
+    for (direction, (took, mut waits)) in [("上传", up), ("下载", down)] {
+        waits.sort();
+        assert!(waits.len() >= 5, "{direction}:只敲了 {} 下", waits.len());
+        let median = waits[waits.len() / 2];
+        assert!(
+            median < Duration::from_millis(500),
+            "{direction}时回显中位数 {median:?}"
+        );
+        assert!(took < Duration::from_secs(5), "{direction}用了 {took:?}");
+    }
 }

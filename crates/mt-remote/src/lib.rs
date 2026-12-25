@@ -22,7 +22,8 @@
 //!
 //! 终端里的内置 SSH(远程项目 pane 的 shell、右键「SSH 连接」接管)不走会话池:每个终端独占
 //! 一条连接,建连放在共享运行时上、提示通道包成不含 tokio 类型的样子交给 GPUI 壳,见
-//! [`open_terminal_shell`]。系统 OpenSSH 回退那条路仍是 [`prepare_remote_launch`]。
+//! [`open_terminal_shell`]。系统 OpenSSH 回退那条路仍是 [`prepare_remote_launch`]。终端右侧文件面板
+//! 的列目录 / 上传 / 下载 / 预览在终端那条连接上另开 SFTP channel,见 [`TerminalFiles`]。
 //!
 //! [`RemoteGitWorkspace`] manages lazy packaged-helper deployment and persistent Git channels.
 //! Managed Git IO runs through [`run_git_on`] or the workspace's bounded async request queue;
@@ -105,6 +106,7 @@ mod git_service;
 mod paths;
 mod session_delete;
 mod sessions;
+mod terminal_files;
 mod terminal_shell;
 mod transfer;
 
@@ -127,6 +129,7 @@ pub use mt_ssh::{AuthFailureReport, AuthMethodUsed, ProbeSuccess};
 pub use paths::*;
 pub use session_delete::*;
 pub use sessions::*;
+pub use terminal_files::*;
 pub use terminal_shell::*;
 pub use transfer::*;
 

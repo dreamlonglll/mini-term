@@ -364,7 +364,8 @@ impl TerminalArea {
         position: gpui::Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let hit = bounds.contains(&position);
+        // 终端右侧的 SSH 文件面板自己收文件(传到服务器),不算落在终端上
+        let hit = bounds.contains(&position) && !self.over_files_panel(pane_id, position, cx);
         let next = if hit {
             Some(pane_id.to_string())
         } else if self.file_drop_pane.as_deref() == Some(pane_id) {
@@ -377,6 +378,13 @@ impl TerminalArea {
             self.file_drop_pane = next;
             cx.notify();
         }
+    }
+
+    fn over_files_panel(&self, pane_id: &str, position: gpui::Point<Pixels>, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .terminal_of_pane(pane_id)
+            .is_some_and(|terminal| terminal.read(cx).over_files_panel(position, cx))
     }
 
     /// 把路径文本当作用户键入写进 pane,并把键盘还给终端(原版 `term.focus()`)。

@@ -111,6 +111,7 @@ mod single_instance;
 mod spin_dot;
 mod ssh_activity;
 mod ssh_assoc;
+mod ssh_files;
 mod ssh_panel;
 mod ssh_quick_connect;
 mod store;
@@ -395,6 +396,10 @@ fn main() {
         cx.background_executor()
             .spawn(async { clipboard::cleanup_old_files() })
             .detach();
+        // SSH 文件面板的预览副本:上次崩溃 / 强杀没删成的在这里清
+        cx.background_executor()
+            .spawn(async { ssh_files::cleanup_stale_previews() })
+            .detach();
         // SSH 临时私钥副本的清理(装机版 `lib.rs::setup` 里的
         // `ssh::cleanup_ssh_temp_keys()`)。远程 pane 起 ssh 前会把私钥复制成
         // 权限收紧的临时文件(`mt_pty::prepare_ssh_key`),上一轮的副本必须在
@@ -583,6 +588,7 @@ fn main() {
             // SSH 会话池优雅断开(对齐装机版 `RunEvent::Exit` 里的那一调)。
             // 池没建过时是 no-op,不会为此现起 tokio 运行时。
             mt_remote::shutdown_on_exit();
+            ssh_files::clear_previews();
             async {}
         })
         .detach();

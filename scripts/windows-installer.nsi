@@ -76,6 +76,8 @@ Unicode true
 ; $LOCALAPPDATA 运行时展开(用户级安装 = 当前用户的 Local)。dev 实例用 MT_APP_DATA_DIR 隔离的目录不归它管
 !define EXTENSIONS_DIR "$LOCALAPPDATA\com.mini-term.app\extensions"
 !define UPDATES_DIR "$LOCALAPPDATA\com.mini-term.app\updates"
+; SSH 文件面板的预览副本(退出时自删,崩溃后可能剩下)
+!define PREVIEWS_DIR "$LOCALAPPDATA\com.mini-term.app\remote-previews"
 
 ; 已装旧版的现场(.onInit 探到,Section 用):空串 = 没装过,走全新安装。
 Var OldUninstaller
@@ -467,6 +469,7 @@ Section "Uninstall"
     DetailPrint "$(MSG_REMOVE_EXTENSIONS)"
     RMDir /r "${EXTENSIONS_DIR}"
     RMDir /r "${UPDATES_DIR}"
+    RMDir /r "${PREVIEWS_DIR}"
     RMDir "$LOCALAPPDATA\com.mini-term.app"
   ${EndIf}
 SectionEnd

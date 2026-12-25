@@ -14,6 +14,8 @@
 //!   位置补读,读到 EOF 为止。落盘方式与此前一致:目标旁的临时文件写完再改名替换,
 //!   失败(含外层超时丢弃 future)删掉临时文件。
 //! - **上传**:见 [`upload`]。
+//! - **终端右侧的文件面板**([`SftpChannel`](crate::SftpChannel))复用这里的收发,多两样东西:在途
+//!   窗口按排队时延伸缩(见 [`crate::pace`]),每次收发挂一个 [`TransferMonitor`] 看进度、随时取消。
 //!
 //! 整段超时默认由调用方在外面套 `tokio::time::timeout`,这里只把协议层的每请求超时放宽到
 //! 同一个窗口;上传另有带整体时限的入口(`pool::run_sftp_upload_until`),到点由这里收尾
@@ -21,8 +23,8 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use russh_sftp::client::error::Error as SftpError;
@@ -30,7 +32,9 @@ use russh_sftp::client::rawsession::Limits;
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::protocol::{Data, FileAttributes, FileType, OpenFlags, Packet, Status, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 
+use crate::pace::{self, Pace};
 use crate::pool::{CachedSession, SftpTransferError};
 
 /// 服务器没通告 `limits@openssh.com` 时每个读 / 写请求的数据量。SFTP 草案要求服务器
@@ -111,7 +115,7 @@ fn ssh_string_pair(first: &str, second: &str) -> Vec<u8> {
     out
 }
 
-fn is_status(error: &SftpError, code: StatusCode) -> bool {
+pub(crate) fn is_status(error: &SftpError, code: StatusCode) -> bool {
     matches!(error, SftpError::Status(status) if status.status_code == code)
 }
 
@@ -124,8 +128,14 @@ fn is_directory(attrs: &FileAttributes) -> bool {
     attrs.permissions.is_some() && attrs.file_type() == FileType::Dir
 }
 
-fn sftp_error(message: String) -> SftpTransferError {
+pub(crate) fn sftp_error(message: String) -> SftpTransferError {
     SftpTransferError::Sftp(message)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `deadline` 为 `None` 时照常跑完;否则到点丢弃 `future`,返回 `None`。
@@ -218,17 +228,78 @@ fn local_partial_path(target: &str) -> String {
 }
 
 // ============================================================================
+// 进度与取消
+// ============================================================================
+
+/// 看着一批收发:走了多少字节,以及随时叫停。克隆共享同一份。
+#[derive(Clone, Debug)]
+pub struct TransferMonitor {
+    bytes: Arc<AtomicU64>,
+    cancelled: Arc<watch::Sender<bool>>,
+}
+
+impl Default for TransferMonitor {
+    fn default() -> Self {
+        Self {
+            bytes: Arc::default(),
+            cancelled: Arc::new(watch::channel(false).0),
+        }
+    }
+}
+
+impl TransferMonitor {
+    /// 对面确认收到 / 已经取回来的字节数(没传成的文件也算在内)。
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// 叫停:正在收发的文件停在当前位置、清掉临时文件后报错,目标原样不动。已经进入替换阶段的
+    /// 照样换完。
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    /// 等到被叫停。
+    pub async fn cancelled(&self) {
+        let mut cancelled = self.cancelled.subscribe();
+        let _ = cancelled.wait_for(|cancelled| *cancelled).await;
+    }
+
+    fn check(&self) -> Result<(), SftpTransferError> {
+        if self.is_cancelled() {
+            Err(cancelled_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// 被叫停的收发报的错。临时文件没清干净时,后面接着写留下了什么。
+pub const TRANSFER_CANCELLED: &str = "the transfer was cancelled";
+
+fn cancelled_error() -> SftpTransferError {
+    sftp_error(TRANSFER_CANCELLED.into())
+}
+
+// ============================================================================
 // SFTP 会话
 // ============================================================================
 
 /// 一次传输用的 SFTP 会话:原始会话 + 握手时协商出的能力。克隆共享同一个会话(上传的
 /// 替换阶段在独立任务里用它)。
 #[derive(Clone)]
-struct TransferSftp {
-    raw: Arc<RawSftpSession>,
+pub(crate) struct TransferSftp {
+    pub(crate) raw: Arc<RawSftpSession>,
     posix_rename: bool,
     read_chunk: u32,
     write_chunk: u32,
+    /// 按排队时延伸缩的在途窗口;会话池的传输为 `None`,用固定窗口。
+    pace: Option<Arc<Mutex<Pace>>>,
+    monitor: TransferMonitor,
 }
 
 impl TransferSftp {
@@ -265,7 +336,61 @@ impl TransferSftp {
                 limits.and_then(|l| l.packet_len),
             ),
             raw: Arc::new(raw),
+            pace: None,
+            monitor: TransferMonitor::default(),
         })
+    }
+
+    /// 在开好的 channel 上握手,在途窗口给终端让路。块小到任何服务器都收得下,不必多一趟往返去问
+    /// 上限。
+    pub(crate) async fn paced(
+        stream: russh::ChannelStream<russh::client::Msg>,
+        request_timeout: Duration,
+    ) -> Result<Self, SftpTransferError> {
+        let raw = RawSftpSession::new(stream);
+        raw.set_timeout(sftp_request_timeout_secs(request_timeout));
+        let version = raw
+            .init()
+            .await
+            .map_err(|e| SftpTransferError::Transport(format!("sftp handshake failed: {e}")))?;
+        Ok(Self {
+            posix_rename: version
+                .extensions
+                .get(POSIX_RENAME_EXTENSION)
+                .is_some_and(|v| v == "1"),
+            read_chunk: pace::MAX_CHUNK,
+            write_chunk: pace::MAX_CHUNK,
+            raw: Arc::new(raw),
+            pace: Some(Arc::new(Mutex::new(Pace::new(Instant::now())))),
+            monitor: TransferMonitor::default(),
+        })
+    }
+
+    /// 同一个会话,进度与取消听 `monitor` 的。
+    pub(crate) fn watched_by(&self, monitor: &TransferMonitor) -> Self {
+        Self {
+            monitor: monitor.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// 已有 `count` 个、共 `bytes` 字节的收发请求在途时,下一个发多大(至多 `chunk`);窗口满了为
+    /// `None`。
+    fn next_chunk(&self, chunk: u32, count: usize, bytes: u64) -> Option<u32> {
+        match &self.pace {
+            Some(pace) => lock(pace).admit(bytes).map(|len| len.min(chunk)),
+            None => (count < requests_in_flight(chunk)).then_some(chunk),
+        }
+    }
+
+    /// `issued` 时发出的收发请求成了,走了 `bytes` 字节。
+    fn answered(&self, issued: Instant, bytes: usize) {
+        self.monitor
+            .bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Some(pace) = &self.pace {
+            lock(pace).answered(issued, Instant::now(), bytes);
+        }
     }
 
     /// 关掉 SFTP channel(best-effort)。只在正常走完(含已知失败)时调用:
@@ -340,33 +465,40 @@ async fn download_file(
         .await
         .map_err(|e| sftp_error(format!("sftp open '{remote_path}' failed: {e}")))?
         .handle;
-    let result = download_open_file(sftp, &handle, remote_path, local_path).await;
+    let result = async {
+        // 大小只当提示:决定预读多远。真正的终点以 EOF 为准(文件可能边读边长)。
+        let size_hint = match sftp.raw.fstat(handle.as_str()).await {
+            Ok(attrs) if is_directory(&attrs.attrs) => {
+                return Err(sftp_error(format!(
+                    "remote path '{remote_path}' is a directory"
+                )));
+            }
+            Ok(attrs) => attrs.attrs.size,
+            Err(_) => None,
+        };
+        download_open_file(sftp, &handle, remote_path, local_path, size_hint, u64::MAX).await
+    }
+    .await;
     let _ = sftp.raw.close(handle.as_str()).await; // best-effort
-    result
+    Ok(result?.unwrap_or_default())
 }
 
-async fn download_open_file(
+/// 把打开的远端文件读到底、落到 `local_path`(写完才替换)。读出来的超过 `max_bytes` 就作罢,返回
+/// `None`,本机目标不动。
+pub(crate) async fn download_open_file(
     sftp: &TransferSftp,
     handle: &str,
     remote_path: &str,
     local_path: &str,
-) -> Result<u64, SftpTransferError> {
-    // 大小只当提示:决定预读多远。真正的终点以 EOF 为准(文件可能边读边长)。
-    let size_hint = match sftp.raw.fstat(handle).await {
-        Ok(attrs) if is_directory(&attrs.attrs) => {
-            return Err(sftp_error(format!(
-                "remote path '{remote_path}' is a directory"
-            )));
-        }
-        Ok(attrs) => attrs.attrs.size,
-        Err(_) => None,
-    };
+    size_hint: Option<u64>,
+    max_bytes: u64,
+) -> Result<Option<u64>, SftpTransferError> {
     let (partial, file) = create_local_partial(local_path).await?;
     let mut cleanup = LocalPartialCleanup(Some(&partial));
     // 文件句柄在 cleanup 之后绑定,提前返回时先关句柄、再删文件。
     let mut file = file;
     let reader = RemoteReader {
-        raw: &sftp.raw,
+        sftp,
         handle,
         path: remote_path,
     };
@@ -374,9 +506,14 @@ async fn download_open_file(
         file: &mut file,
         path: &partial,
         written: 0,
+        max_bytes,
     };
-    read_pipelined(&reader, &mut sink, sftp.read_chunk, size_hint).await?;
+    let read = read_pipelined(&reader, &mut sink, sftp.read_chunk, size_hint).await;
     let copied = sink.written;
+    if copied > max_bytes {
+        return Ok(None);
+    }
+    read?;
     file.flush()
         .await
         .map_err(|e| sftp_error(format!("flush local file '{partial}' failed: {e}")))?;
@@ -388,7 +525,7 @@ async fn download_open_file(
         ))
     })?;
     cleanup.0 = None;
-    Ok(copied)
+    Ok(Some(copied))
 }
 
 /// 在目标旁边排他创建本地临时文件;名字撞上(多半是崩溃留下的残留)就换个序号。
@@ -435,7 +572,7 @@ impl Drop for LocalPartialCleanup<'_> {
 }
 
 struct RemoteReader<'a> {
-    raw: &'a RawSftpSession,
+    sftp: &'a TransferSftp,
     handle: &'a str,
     path: &'a str,
 }
@@ -465,26 +602,37 @@ struct LocalSink<'a> {
     file: &'a mut tokio::fs::File,
     path: &'a str,
     written: u64,
+    max_bytes: u64,
 }
 
 impl LocalSink<'_> {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), SftpTransferError> {
+        self.written += bytes.len() as u64;
+        if self.written > self.max_bytes {
+            return Err(sftp_error(format!(
+                "the remote file is larger than {} bytes",
+                self.max_bytes
+            )));
+        }
         self.file
             .write_all(bytes)
             .await
-            .map_err(|e| sftp_error(format!("write local file '{}' failed: {e}", self.path)))?;
-        self.written += bytes.len() as u64;
-        Ok(())
+            .map_err(|e| sftp_error(format!("write local file '{}' failed: {e}", self.path)))
     }
 }
 
 async fn read_at(
-    raw: &RawSftpSession,
+    sftp: &TransferSftp,
     handle: &str,
     offset: u64,
     len: u32,
 ) -> (u64, u32, Result<Data, SftpError>) {
-    (offset, len, raw.read(handle, offset, len).await)
+    let issued = Instant::now();
+    let result = sftp.raw.read(handle, offset, len).await;
+    if let Ok(data) = &result {
+        sftp.answered(issued, data.data.len());
+    }
+    (offset, len, result)
 }
 
 /// 多个读请求同时在途,结果按偏移顺序写进 `sink`。
@@ -494,24 +642,36 @@ async fn read_at(
 /// - 短读(服务器给的少于要的):当场顺序补读这一段剩下的部分,补齐了才处理下一个结果;
 ///   补读拿到了数据说明服务器有没通告的读上限,之后的请求按观察到的长度缩小。
 /// - 读到 EOF(状态码或空数据)即止,之后已发出的请求结果直接丢弃。
+/// - 被叫停(见 [`TransferMonitor`])当场返回,不等在途的结果。
 async fn read_pipelined(
     reader: &RemoteReader<'_>,
     sink: &mut LocalSink<'_>,
     mut chunk: u32,
     mut size_hint: Option<u64>,
 ) -> Result<(), SftpTransferError> {
+    let sftp = reader.sftp;
+    let mut cancelled = std::pin::pin!(sftp.monitor.cancelled());
     let mut pending = FuturesOrdered::new();
     let mut next_offset = 0u64;
+    let mut requested = 0u64;
     loop {
-        while pending.len() < requests_in_flight(chunk)
-            && should_issue_read(next_offset, size_hint, pending.len())
-        {
-            pending.push_back(read_at(reader.raw, reader.handle, next_offset, chunk));
-            next_offset += u64::from(chunk);
+        while should_issue_read(next_offset, size_hint, pending.len()) {
+            let Some(len) = sftp.next_chunk(chunk, pending.len(), requested) else {
+                break;
+            };
+            pending.push_back(read_at(sftp, reader.handle, next_offset, len));
+            next_offset += u64::from(len);
+            requested += u64::from(len);
         }
-        let Some((offset, len, result)) = pending.next().await else {
+        let next = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(cancelled_error()),
+            next = pending.next() => next,
+        };
+        let Some((offset, len, result)) = next else {
             return Ok(());
         };
+        requested -= u64::from(len);
         let data = match result {
             Ok(data) => data.data,
             Err(error) if is_status(&error, StatusCode::Eof) => return Ok(()),
@@ -547,7 +707,8 @@ async fn fill_gap(
 ) -> Result<bool, SftpTransferError> {
     while from < to {
         let len = u32::try_from(to - from).unwrap_or(u32::MAX);
-        let data = match reader.raw.read(reader.handle, from, len).await {
+        let (_, _, result) = read_at(reader.sftp, reader.handle, from, len).await;
+        let data = match result {
             Ok(data) => data.data,
             Err(error) if is_status(&error, StatusCode::Eof) => return Ok(true),
             Err(error) => return Err(reader.read_error(from, &error)),
@@ -626,16 +787,28 @@ pub(crate) async fn upload(
         // 不关 SFTP 会话 —— 后台删除还要用它,最后一个引用放掉时自然关闭。
         None => return Err(progress.timed_out(remote_path)),
         Some(Err(error)) => Err(error),
-        Some(Ok(Staged::Written(written))) => Ok(written),
-        Some(Ok(Staged::Ready(commit))) => {
-            let written = commit.size;
-            commit_detached(&sftp, session, options.keep_alive, commit)
-                .await
-                .map(|()| written)
+        Some(Ok(staged)) => {
+            let held = (session.detached_sftp_lease(), options.keep_alive);
+            staged.finish(&sftp, held).await
         }
     };
     sftp.close();
     result
+}
+
+/// 在一条已经开好的会话上上传,口径同 [`upload`];`held` 见 [`commit_detached`]。
+pub(crate) async fn upload_on(
+    sftp: &TransferSftp,
+    local_path: &str,
+    remote_path: &str,
+    held: impl Send + 'static,
+) -> Result<u64, SftpTransferError> {
+    let mut local = open_local_source(local_path).await?;
+    let progress = UploadProgress::default();
+    stage_upload(sftp, &mut local, local_path, remote_path, &progress)
+        .await?
+        .finish(sftp, held)
+        .await
 }
 
 /// 上传入口的选项(两个公开入口的差别在这里)。
@@ -665,17 +838,11 @@ enum UploadStage {
 
 impl UploadProgress {
     fn set(&self, stage: UploadStage) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = stage;
+        *lock(&self.0) = stage;
     }
 
     fn stage(&self) -> UploadStage {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock(&self.0).clone()
     }
 
     /// 到点时的报错:写明远端文件处在什么状态。
@@ -705,6 +872,23 @@ enum Staged {
     Ready(PendingCommit),
 }
 
+impl Staged {
+    /// 该替换的替换掉,返回写出去的字节数。
+    async fn finish(
+        self,
+        sftp: &TransferSftp,
+        held: impl Send + 'static,
+    ) -> Result<u64, SftpTransferError> {
+        match self {
+            Self::Written(written) => Ok(written),
+            Self::Ready(commit) => {
+                let written = commit.size;
+                commit_detached(sftp, held, commit).await.map(|()| written)
+            }
+        }
+    }
+}
+
 /// 写完的临时文件 + 替换它要用的信息。
 struct PendingCommit {
     staging: String,
@@ -717,21 +901,18 @@ struct PendingCommit {
 
 /// 在独立任务里跑替换(含回滚)并等它的结果。调用方的 future 被丢弃(外层超时 / 取消)
 /// 时任务照样跑完 —— 半路停下可能让目标路径消失(原文件已挪成备份、新文件还没就位);
-/// 结局记进日志。任务持有 SFTP 会话的一份引用、一份 SFTP lease(reaper / LRU 不回收会话)
-/// 与调用方给的 `keep_alive`。
+/// 结局记进日志。任务持有 SFTP 会话的一份引用与 `held`:让连接活到替换跑完的东西(会话池的
+/// SFTP lease 之类,reaper / LRU 不回收它)。
 async fn commit_detached(
     sftp: &TransferSftp,
-    session: &CachedSession,
-    keep_alive: Option<Arc<CachedSession>>,
+    held: impl Send + 'static,
     commit: PendingCommit,
 ) -> Result<(), SftpTransferError> {
     let worker = sftp.clone();
-    let lease = session.detached_sftp_lease();
     let target = commit.target.clone();
     let (reply, outcome) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let _lease = lease;
-        let _keep_alive = keep_alive;
+        let _held = held;
         let PendingCommit {
             staging,
             target,
@@ -1055,6 +1236,9 @@ async fn stage_upload(
         let error = sftp_error(format!("sftp close remote '{staging}' failed: {error}"));
         return Err(cleanup.discard_with(sftp, error).await);
     }
+    if let Err(error) = sftp.monitor.check() {
+        return Err(cleanup.discard_with(sftp, error).await);
+    }
 
     // 进入替换阶段:临时文件的去留从此由替换流程按原文件的状态决定。
     cleanup.path = None;
@@ -1231,6 +1415,8 @@ async fn upload_in_place(
     eprintln!(
         "[mt-ssh] upload: '{target}' cannot be replaced safely: {reason}; overwriting it in place"
     );
+    // 打开就会截断:已经叫停的别再动它
+    sftp.monitor.check()?;
     // 截断在 open 时就可能已经生效:发出 open 之前就记下「原地写」。
     progress.set(UploadStage::InPlace {
         target: target.to_string(),
@@ -1304,15 +1490,20 @@ async fn read_full(file: &mut tokio::fs::File, buf: &mut [u8]) -> std::io::Resul
 }
 
 async fn write_at(
-    raw: &RawSftpSession,
+    sftp: &TransferSftp,
     handle: &str,
     offset: u64,
     data: Vec<u8>,
-) -> (u64, Result<Status, SftpError>) {
-    (offset, raw.write(handle, offset, data).await)
+) -> (u64, usize, Result<Status, SftpError>) {
+    let (issued, len) = (Instant::now(), data.len());
+    let result = sftp.raw.write(handle, offset, data).await;
+    if result.is_ok() {
+        sftp.answered(issued, len);
+    }
+    (offset, len, result)
 }
 
-/// 本地文件从头流式写到远端句柄:多个写请求同时在途(约 1 MiB),任一失败即止。
+/// 本地文件从头流式写到远端句柄:多个写请求同时在途,任一失败或被叫停即止。
 async fn write_pipelined(
     sftp: &TransferSftp,
     handle: &str,
@@ -1320,29 +1511,38 @@ async fn write_pipelined(
     local: &mut tokio::fs::File,
     local_path: &str,
 ) -> Result<u64, SftpTransferError> {
-    let chunk = sftp.write_chunk as usize;
-    let max_in_flight = requests_in_flight(sftp.write_chunk);
+    let mut cancelled = std::pin::pin!(sftp.monitor.cancelled());
     let mut in_flight = FuturesUnordered::new();
     let mut offset = 0u64;
+    let mut unanswered = 0u64;
     let mut local_done = false;
     loop {
-        while !local_done && in_flight.len() < max_in_flight {
-            let mut buf = vec![0u8; chunk];
+        while !local_done {
+            let Some(chunk) = sftp.next_chunk(sftp.write_chunk, in_flight.len(), unanswered) else {
+                break;
+            };
+            let mut buf = vec![0u8; chunk as usize];
             let read = read_full(local, &mut buf)
                 .await
                 .map_err(|e| sftp_error(format!("read local file '{local_path}' failed: {e}")))?;
-            local_done = read < chunk;
+            local_done = read < buf.len();
             if read == 0 {
                 break;
             }
             buf.truncate(read);
-            in_flight.push(write_at(&sftp.raw, handle, offset, buf));
+            in_flight.push(write_at(sftp, handle, offset, buf));
             offset += read as u64;
+            unanswered += read as u64;
         }
-        match in_flight.next().await {
+        let next = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(cancelled_error()),
+            next = in_flight.next() => next,
+        };
+        match next {
             None => return Ok(offset),
-            Some((_, Ok(_))) => {}
-            Some((at, Err(error))) => {
+            Some((_, len, Ok(_))) => unanswered -= len as u64,
+            Some((at, _, Err(error))) => {
                 return Err(sftp_error(format!(
                     "sftp write to '{remote_path}' at offset {at} failed: {error}"
                 )));

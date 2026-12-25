@@ -24,8 +24,10 @@ mod connect;
 mod interact;
 mod key_unlock;
 mod known_hosts;
+mod pace;
 pub mod pool;
 pub mod sftp;
+mod sftp_channel;
 mod sftp_transfer;
 pub mod shell;
 mod target;
@@ -42,9 +44,11 @@ pub use pool::{
     CachedSession, MtClient, PoolConfig, ProbeSuccess, SftpTransferError, SshClientEnv, SshPool,
 };
 pub use sftp::{SftpDirEntry, SftpHandle, SftpNodeKind};
+pub use sftp_channel::{SftpChannel, SftpListedEntry};
+pub use sftp_transfer::{TransferMonitor, TRANSFER_CANCELLED};
 pub use shell::{
     ShellConfig, ShellEnd, ShellExit, ShellOpenError, ShellOpenErrorKind, ShellPrompt,
-    ShellRequest, ShellSession,
+    ShellRequest, ShellSession, ShellSftp,
 };
 
 // 函数单列一组:与类型混在同一个 `{}` 里时,rustfmt 2021 / 2024 两种口径的排序相反。

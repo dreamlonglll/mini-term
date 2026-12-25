@@ -173,6 +173,16 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
 （重连遮罩照常），接管则收场后再补一条 toast；收场留一行 `Connection to <host> closed.`
 （断线是原因）。「SSH 已连接」灯：接管按会话生命周期报，`quick_ssh` 进程树轮询只留给回退那条。
 
+**SSH 文件面板**（`mt-app::ssh_files` + `mt_remote::TerminalFiles` + `mt_ssh::ShellSftp`）：右键 SSH 连上后出现在该终端右侧，断开就收起。它画在 `TerminalPane` **里面**，不是 `SplitNode` 的叶子、不落盘；出现与否每次渲染时按会话真值对账（`FilesDock::sync`），不靠事件增删。
+
+- **走终端那条已认证的连接**另开 SFTP channel，不经会话池：密码 / OTP 可能是在终端里现敲的，池子登不上去。`ShellSftp` 只握弱引用，终端收场即断，绝不另起连接。系统 OpenSSH 回退够不着 ssh.exe 手里的连接，不自动开，用户从右键菜单打开时才走会话池另登录一次。
+- ⚠️ **在终端那条连接上收发文件只走 `mt_ssh::SftpChannel`**：它的在途窗口按排队时延伸缩（`mt-ssh::pace`，LEDBAT 思路），给终端让路。会话池那条固定 1 MiB 在途的流水线搬过来，512 KB/s 链路上敲一个键要等 1～2 秒才回显（实测；改后 0.15 秒以内，传输总时长不变）。守门测试 `typing_stays_responsive_while_a_file_moves_on_a_slow_link`。
+- **网络卡住时**：`TerminalFiles` 全是异步的，界面线程不等网络。列目录 / 预览丢掉 future 就是取消；上传 / 下载不随窗口走，只认 `TransferControl::cancel`（界面当场放手，没传完的临时文件后台清）。单个请求等 120s，卡过 5s 才被放弃的那条 channel 不再复用；连接真断由终端的 keepalive 判，在途的当场报错（`until_ended`）。界面口径（`browse::Waiting`）：150ms 内不吭声，之后在发起的那一行 / 那颗按钮上转圈，5s 起说等了几秒；去过的目录先摆记着的那一页再核对；同一个又点一遍接着等、不从头来；同一终端重连同一台回到断开前的目录。
+- **动画**：面板整块从右缘滑进滑出（`DRAWER_IN` / `DRAWER_OUT`，半路能掉头），终端只在头一帧重排一次，**不许逐帧改终端宽度**（PTY 会一路 resize）；正往外滑的不算开着、不接鼠标。鼠标进目录 / 点上一级时新旧两页按方向推移（`PANEL_SWAP`），键盘、敲路径、刷新瞬切；传输条走 `HeightReveal`。
+- ⚠️ **面板开合不许让本地 PTY 跟着变宽窄**：ConPTY 与 grid 各按各的规则重排，本地提示符会画到错的行上。所以面板开着时 `TerminalPane::note_dock_bounds` 把「面板收起后」的尺寸告诉会话（`set_undocked_size`），接管期间基底一直按它，`finish_takeover` 先把 grid 调回这个尺寸再还原快照；pane 的 resize 计时器到点时取 `term_size()` 的当前值，不用排队时的旧值。守门单测是 `文件面板开合之后本地提示符还在原来那一行`（真 ConPTY + 真 PowerShell）。
+- **预览只读**：远端只有 stat + 只读打开，取一份到 `remote-previews/`，按 `DocumentSource::Local { external: true }` 打开；每个文件各住一个目录。副本在本机、内容却是服务器给的，判「可不可信」一律问 `DocumentSource::is_untrusted()` 而不是 `is_remote()`：HTML 只看源码、Markdown 先清洗。文件页与页签经 `ssh_files::preview_origin` 显示远端位置，不显示那条本机路径。覆盖上传走 mt-ssh 的流水线，保留目标的权限 / 属主 / 软链。
+- 面板平时 `occlude()`（外层分组点一下会把键盘抢回终端），**拖拽中不挡**，否则页签拖到面板上方时分屏落点失灵；`note_file_drag_over` 单独把面板区域排除掉。
+
 ### 持久化布局：数据目录里有什么
 
 `{active_data_dir}`（`%APPDATA%\com.mini-term.app`，dev 实例由 `MT_APP_DATA_DIR` 覆盖）：
@@ -192,6 +202,7 @@ shell 就绪时才过旁路冲刷）。⚠️ `begin_takeover` 会关掉 win32-i
 | `mini-term.log` | 装机版的 stderr/stdout（全部 `eprintln!`、panic 连同 backtrace 与模块基址、启动埋点）。只在进程没有控制台时接管，启动时超 2 MB 轮转成 `.log.1`；`MT_LOG_FILE=1` 可在控制台下强制落文件。backtrace 要解析成函数名 + 行号，把 release 资产里同版本的 `Mini-Term_<版本>_x64-pdb.zip` 解压到安装目录（`mini_term.pdb` 与 exe 同目录） | 主程序（`mt-app::logfile`） |
 | `instance.lock` / `instance.window`（Windows）/ `instance.sock`（macOS、Linux） | 同一个数据目录只许一个实例（`mt-app::single_instance`）：`config.db` 按「内存里那份就是全部」写回，两个实例共用会互删对方刚加的项目与连接。第一个实例全程握着锁文件的独占锁，退出 / 崩溃由系统释放；再次启动时把已开的窗口叫到前面后退出，后两个文件就是用来找那个窗口的。锁按目录算，`MT_APP_DATA_DIR` 隔离的 dev 实例照常与装机版并跑；**没隔离就 `cargo run` 会直接切到装机版窗口并退出** | 主程序 |
 | `extensions/` | **仅 dev 隔离实例**（设了 `MT_APP_DATA_DIR`）的按需扩展目录。装机版的扩展目录**不在这里**：在 `dirs::data_local_dir()/com.mini-term.app/extensions`（Windows 是 `%LOCALAPPDATA%`，Local 不是 Roaming —— 几十 MB 二进制不该进漫游配置），见下文「按需扩展」 | 主程序（`mt-extensions`） |
+| `remote-previews/` | SSH 文件面板的只读预览副本，与 `extensions/` 同级，每次运行一个子目录；退出时删自己的，启动时清掉以前没删成的 | 主程序（`mt-app::ssh_files::preview`） |
 | `updates/` | 在线更新安装包缓存，与 `extensions/` 同级（装机版在 `dirs::data_local_dir()/com.mini-term.app/updates`，dev 隔离实例在 `{MT_APP_DATA_DIR}/updates`）。安装包可走 `extensionsDownloadUrl` 镜像模板，但期望 SHA-256 强制取官方 GitHub API `digest` 或官方 `SHA256SUMS.txt`（fail-closed）；启动后延迟 5s 清理 `<= 当前版本` 的旧目录与 `.part-*`。Windows 正式装机版走 `setup.exe /S /LAUNCH` 静默更新并重启，真卸载删该目录、升级保留 | 主程序（`mt-app::updater`） |
 
 ⚠️ **config.db 前向兼容**：预览版与正式版会来回装、共用同一个库，所以旧版本**只删自己认识的键**，不认识的 settings 键、项目/连接行里不认识的字段（`extra`）、读不懂的键与行都原样留着（口径见 `mt-config/src/db.rs` 模块注释）。由此两条硬规矩：**删 `AppConfig` 字段时把键名加进 `db.rs` 的 `RETIRED_KEYS`**（否则库里旧值永远留着）；**下线的键名永不复用**。

@@ -670,7 +670,7 @@ impl FileViewer {
         let clickable_lightbox = external_link.is_none();
         let lightbox_open = self.lightbox.is_some();
         let source = resolve_image_src(&image.url, &base_dir);
-        let el = if self.source.is_remote() {
+        let el = if self.source.is_untrusted() {
             match source {
                 MdImageSrc::Remote(url)
                     if markdown_image_can_load(
@@ -1607,7 +1607,7 @@ impl FileViewer {
         let (blocks, generation) = self.md_blocks(
             self.preview_source(),
             &base_dir,
-            !self.source.is_remote(),
+            !self.source.is_untrusted(),
             window,
             cx,
         );
@@ -1753,7 +1753,7 @@ impl FileViewer {
             return div().into_any_element();
         };
         let style = self.preview_text_style(cx);
-        let md_extensions = (!self.source.is_remote()).then_some(&self.md_image_extensions);
+        let md_extensions = (!self.source.is_untrusted()).then_some(&self.md_image_extensions);
         // 块间距按原版纵向节奏由这里统一给(em 基准,随 uiFontSize 缩放),
         // TextView 内部的 paragraph_gap 在非虚拟化路径上是坏的(见 split_md_document
         // 注释)
@@ -1822,7 +1822,7 @@ impl FileViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        debug_assert!(!self.source.is_remote());
+        debug_assert!(!self.source.is_untrusted());
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(webview) = self.render_web_preview(super::webview::PageKind::Html, window, cx) {
             return webview;

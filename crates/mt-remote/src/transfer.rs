@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use mt_config::SshConnection;
-use mt_ssh::{SftpHandle, SftpNodeKind};
+use mt_ssh::{SftpHandle, SftpNodeKind, TRANSFER_CANCELLED};
 
+use super::terminal_files::FileCarrier;
 use super::{
     FileConflictStrategy, LOCAL_TRANSFER_SEQUENCE, PASTE_UPLOAD_FINISH_GRACE,
     PASTE_UPLOAD_TOTAL_TIMEOUT, join_posix, keep_both_name, keep_both_remote_path, open_sftp,
@@ -20,6 +21,24 @@ pub struct FileOperationSummary {
     pub failed: usize,
     pub bytes: u64,
     pub warnings: Vec<String>,
+}
+
+impl FileOperationSummary {
+    /// 一项没成:用户叫停的不算失败,只把没清干净的临时文件记下来。
+    fn note_failure(&mut self, error: String, carrier: Option<&FileCarrier>) {
+        if carrier.is_none_or(|carrier| !carrier.is_cancelled()) {
+            self.failed += 1;
+            self.warnings.push(error);
+            return;
+        }
+        let leftover = match error.split_once(TRANSFER_CANCELLED) {
+            Some((_, leftover)) => leftover.trim_start_matches("; "),
+            None => error.as_str(),
+        };
+        if !leftover.is_empty() {
+            self.warnings.push(leftover.to_string());
+        }
+    }
 }
 
 async fn remove_remote_tree(
@@ -455,26 +474,32 @@ pub fn upload_conflicts(
     let st = state();
     st.block_on(async move {
         let sftp = open_sftp(st, conn).await?;
-        let result = async {
-            let target_dir =
-                validate_remote_dir_under_root(&sftp, project_root, target_dir).await?;
-            let existing: HashSet<String> = sftp
-                .read_dir(&target_dir)
-                .await
-                .map_err(|e| format!("读取远程目录失败: {}", e.message()))?
-                .into_iter()
-                .map(|entry| entry.name)
-                .collect();
-            Ok(collect_upload_conflicts(&existing, local_paths))
-        }
-        .await;
+        let result = scan_upload_conflicts(&sftp, project_root, target_dir, local_paths).await;
         sftp.close().await;
         result
     })
 }
 
+pub(super) async fn scan_upload_conflicts(
+    sftp: &SftpHandle,
+    project_root: &str,
+    target_dir: &str,
+    local_paths: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let target_dir = validate_remote_dir_under_root(sftp, project_root, target_dir).await?;
+    let existing: HashSet<String> = sftp
+        .read_dir(&target_dir)
+        .await
+        .map_err(|e| format!("读取远程目录失败: {}", e.message()))?
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    Ok(collect_upload_conflicts(&existing, local_paths))
+}
+
 async fn upload_path_tree(
     sftp: &SftpHandle,
+    carrier: Option<&FileCarrier>,
     local_root: PathBuf,
     remote_root: String,
     strategy: FileConflictStrategy,
@@ -684,10 +709,17 @@ async fn upload_path_tree(
                 SftpNodeKind::File => {
                     let overwrite =
                         existing.is_some() && strategy == FileConflictStrategy::Overwrite;
-                    summary.bytes += sftp
-                        .upload_file(&local, &remote, overwrite)
-                        .await
-                        .map_err(|e| format!("上传文件失败: {}", e.message()))?;
+                    let sent = match (carrier, local.to_str()) {
+                        (Some(carrier), Some(local)) => {
+                            // 流水线一律替换目标:没打算覆盖的,动手前再看一眼有没有刚冒出来的同名文件
+                            if !overwrite && sftp.node_kind(&remote).await.is_ok() {
+                                return Err(format!("远程目标刚刚出现同名条目: {remote}"));
+                            }
+                            carrier.upload(local, &remote).await
+                        }
+                        _ => sftp.upload_file(&local, &remote, overwrite).await,
+                    };
+                    summary.bytes += sent.map_err(|e| format!("上传文件失败: {}", e.message()))?;
                     invalidate_remote_cache_subtree(remote_cache, &remote);
                     set_remote_kind_cached(remote_cache, &remote, SftpNodeKind::File)?;
                     summary.completed += 1;
@@ -738,48 +770,61 @@ pub fn upload_paths(
     let st = state();
     st.block_on(async move {
         let sftp = open_sftp(st, conn).await?;
-        let result = async {
-            let target_dir =
-                validate_remote_dir_under_root(&sftp, project_root, target_dir).await?;
-            let mut summary = FileOperationSummary::default();
-            let mut remote_cache = RemoteDirectoryCache::new();
-            for local in local_paths {
-                let Some(name) = local.file_name().and_then(|name| name.to_str()) else {
-                    summary.skipped += 1;
-                    summary.warnings.push(format!(
-                        "已跳过名称不是有效 UTF-8 的本地条目: {}",
-                        local.display()
-                    ));
-                    continue;
-                };
-                if !valid_remote_name(name) {
-                    summary.skipped += 1;
-                    summary
-                        .warnings
-                        .push(format!("已跳过远程不支持的名称: {name}"));
-                    continue;
-                }
-                if let Err(error) = upload_path_tree(
-                    &sftp,
-                    local.clone(),
-                    join_posix(&target_dir, name),
-                    strategy,
-                    &mut summary,
-                    &mut remote_cache,
-                )
-                .await
-                {
-                    remote_cache.clear();
-                    summary.failed += 1;
-                    summary.warnings.push(error);
-                }
-            }
-            Ok(summary)
-        }
-        .await;
+        let result =
+            upload_items(&sftp, None, project_root, target_dir, local_paths, strategy).await;
         sftp.close().await;
         result
     })
+}
+
+/// `carrier` 给了的(终端文件面板)逐个文件走它收发;`None`(远程项目文件树)用 [`SftpHandle`] 自己
+/// 那套逐块收发。[`download_items`] 同此。
+pub(super) async fn upload_items(
+    sftp: &SftpHandle,
+    carrier: Option<&FileCarrier>,
+    project_root: &str,
+    target_dir: &str,
+    local_paths: &[PathBuf],
+    strategy: FileConflictStrategy,
+) -> Result<FileOperationSummary, String> {
+    let target_dir = validate_remote_dir_under_root(sftp, project_root, target_dir).await?;
+    let mut summary = FileOperationSummary::default();
+    let mut remote_cache = RemoteDirectoryCache::new();
+    for local in local_paths {
+        if carrier.is_some_and(FileCarrier::is_cancelled) {
+            break;
+        }
+        let Some(name) = local.file_name().and_then(|name| name.to_str()) else {
+            summary.skipped += 1;
+            summary.warnings.push(format!(
+                "已跳过名称不是有效 UTF-8 的本地条目: {}",
+                local.display()
+            ));
+            continue;
+        };
+        if !valid_remote_name(name) {
+            summary.skipped += 1;
+            summary
+                .warnings
+                .push(format!("已跳过远程不支持的名称: {name}"));
+            continue;
+        }
+        if let Err(error) = upload_path_tree(
+            sftp,
+            carrier,
+            local.clone(),
+            join_posix(&target_dir, name),
+            strategy,
+            &mut summary,
+            &mut remote_cache,
+        )
+        .await
+        {
+            remote_cache.clear();
+            summary.note_failure(error, carrier);
+        }
+    }
+    Ok(summary)
 }
 
 pub(super) fn ensure_local_download_target(
@@ -835,8 +880,21 @@ pub fn download_conflicts(
     Ok(conflicts)
 }
 
+/// 还没提交的本机暂存目录。正常出错自己会清;整趟下载被丢弃(终端断了)时由 drop 兜底。
+#[derive(Default)]
+struct LocalStagings(HashSet<PathBuf>);
+
+impl Drop for LocalStagings {
+    fn drop(&mut self) {
+        for staging_container in self.0.drain() {
+            let _ = remove_local_entry(&staging_container);
+        }
+    }
+}
+
 async fn download_remote_tree(
     sftp: &SftpHandle,
+    carrier: Option<&FileCarrier>,
     remote_root: String,
     download_root: &Path,
     local_root: PathBuf,
@@ -868,7 +926,7 @@ async fn download_remote_tree(
         inside_staging: false,
         staging_replaces_existing: false,
     }];
-    let mut staging_containers = HashSet::new();
+    let mut staging_containers = LocalStagings::default();
     let mut result: Result<(), String> = async {
         while let Some(work) = stack.pop() {
             let (remote, desired_local, known_kind, inside_staging, staging_replaces_existing) =
@@ -914,7 +972,7 @@ async fn download_remote_tree(
                             *summary = rollback_summary;
                             return Err(error);
                         }
-                        staging_containers.remove(&staging_container);
+                        staging_containers.0.remove(&staging_container);
                         summary.completed += 1;
                         continue;
                     }
@@ -994,7 +1052,7 @@ async fn download_remote_tree(
                                     create_local_staging_directory(&local)?;
                                 ensure_local_download_target(download_root, &staging_container)?;
                                 ensure_local_download_target(download_root, &staging)?;
-                                staging_containers.insert(staging_container.clone());
+                                staging_containers.0.insert(staging_container.clone());
                                 stack.push(DownloadWork::CommitDirectory {
                                     staging: staging.clone(),
                                     staging_container,
@@ -1052,10 +1110,17 @@ async fn download_remote_tree(
                 SftpNodeKind::File => {
                     let overwrite =
                         existing.is_some() && strategy == FileConflictStrategy::Overwrite;
-                    summary.bytes += sftp
-                        .download_file(&remote, &local, overwrite)
-                        .await
-                        .map_err(|e| format!("下载远程文件失败: {}", e.message()))?;
+                    let received = match (carrier, local.to_str()) {
+                        (Some(carrier), Some(target)) => {
+                            if !overwrite && std::fs::symlink_metadata(&local).is_ok() {
+                                return Err(format!("本地目标刚刚出现同名条目: {target}"));
+                            }
+                            carrier.download(&remote, target).await
+                        }
+                        _ => sftp.download_file(&remote, &local, overwrite).await,
+                    };
+                    summary.bytes +=
+                        received.map_err(|e| format!("下载远程文件失败: {}", e.message()))?;
                     summary.completed += 1;
                 }
                 SftpNodeKind::Symlink | SftpNodeKind::Other => unreachable!(),
@@ -1073,7 +1138,7 @@ async fn download_remote_tree(
             *summary = summary_before;
         }
         let mut cleanup_errors = Vec::new();
-        for staging_container in staging_containers {
+        for staging_container in std::mem::take(&mut staging_containers.0) {
             if std::fs::symlink_metadata(&staging_container).is_ok()
                 && let Err(error) = remove_local_entry(&staging_container)
             {
@@ -1101,6 +1166,32 @@ pub fn download_entries(
     download_dir: &Path,
     strategy: FileConflictStrategy,
 ) -> Result<FileOperationSummary, String> {
+    let download_root = prepare_download_root(download_dir)?;
+    let st = state();
+    st.block_on(async move {
+        let sftp = open_sftp(st, conn).await?;
+        let result = async {
+            let mut items = Vec::with_capacity(remote_paths.len());
+            for remote_path in remote_paths {
+                let remote = validate_remote_leaf_under_root(
+                    &sftp,
+                    project_root,
+                    &remote_path.to_string_lossy(),
+                )
+                .await?;
+                let name = split_posix_leaf(&remote)?.1.to_string();
+                items.push((remote, name));
+            }
+            download_items(&sftp, None, items, &download_root, strategy).await
+        }
+        .await;
+        sftp.close().await;
+        result
+    })
+}
+
+/// 备好本机下载目录(不在就建)并返回它的真实路径。
+pub(super) fn prepare_download_root(download_dir: &Path) -> Result<PathBuf, String> {
     if !download_dir.is_absolute() {
         return Err(format!(
             "下载目录必须是绝对路径: {}",
@@ -1111,43 +1202,39 @@ pub fn download_entries(
         .map_err(|e| format!("无法创建下载目录 {}: {e}", download_dir.display()))?;
     mt_config::AppConfig::validate_download_dir(download_dir)
         .map_err(|e| format!("下载目录不可用: {e:#}"))?;
-    let download_root = mt_core::path::canonicalize(download_dir)
-        .map_err(|e| format!("无法解析下载目录 {}: {e}", download_dir.display()))?;
-    let st = state();
-    st.block_on(async move {
-        let sftp = open_sftp(st, conn).await?;
-        let result = async {
-            let mut summary = FileOperationSummary::default();
-            for remote_path in remote_paths {
-                let remote = validate_remote_leaf_under_root(
-                    &sftp,
-                    project_root,
-                    &remote_path.to_string_lossy(),
-                )
-                .await?;
-                let (_, name) = split_posix_leaf(&remote)?;
-                let local_root =
-                    checked_local_download_child(&download_root, &download_root, name)?;
-                if let Err(error) = download_remote_tree(
-                    &sftp,
-                    remote,
-                    &download_root,
-                    local_root,
-                    strategy,
-                    &mut summary,
-                )
-                .await
-                {
-                    summary.failed += 1;
-                    summary.warnings.push(error);
-                }
-            }
-            Ok(summary)
+    mt_core::path::canonicalize(download_dir)
+        .map_err(|e| format!("无法解析下载目录 {}: {e}", download_dir.display()))
+}
+
+/// 逐项下载 `(远端路径, 落到本机的名字)`。一项失败记进汇总,其余照下。
+pub(super) async fn download_items(
+    sftp: &SftpHandle,
+    carrier: Option<&FileCarrier>,
+    items: Vec<(String, String)>,
+    download_root: &Path,
+    strategy: FileConflictStrategy,
+) -> Result<FileOperationSummary, String> {
+    let mut summary = FileOperationSummary::default();
+    for (remote, name) in items {
+        if carrier.is_some_and(FileCarrier::is_cancelled) {
+            break;
         }
-        .await;
-        sftp.close().await;
-        result
-    })
+        let local_root = checked_local_download_child(download_root, download_root, &name)?;
+        if let Err(error) = download_remote_tree(
+            sftp,
+            carrier,
+            remote,
+            download_root,
+            local_root,
+            strategy,
+            &mut summary,
+        )
+        .await
+        {
+            summary.note_failure(error, carrier);
+        }
+    }
+    Ok(summary)
 }
 
 // ---------------------------------------------------------------------------

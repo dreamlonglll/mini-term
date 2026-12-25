@@ -702,12 +702,15 @@ pub fn describe_extension_error(error: &ExtensionError) -> String {
     }
 }
 
-/// 字节数的显示(`1.9 MB` / `512 KB`)。
+/// 字节数的显示(`1.2 GB` / `1.9 MB` / `512 KB`)。
 pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
     let value = bytes as f64;
-    if value >= MB {
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
         format!("{:.1} MB", value / MB)
     } else if value >= KB {
         format!("{:.0} KB", value / KB)
