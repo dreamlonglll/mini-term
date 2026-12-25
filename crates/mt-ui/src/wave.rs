@@ -1643,26 +1643,29 @@ impl Element for WaveBox {
 /// div().id("save-btn").cursor_pointer().wave().on_click(...)
 /// div().id("danger-btn").cursor_pointer().wave_tint(px(4.0), ui::color_error())
 /// ```
+///
+/// ⚠️ 这里不许设定位方式：波动层总是铺满父元素，父元素是 `relative`（gpui 默认）还是
+/// `absolute` 都行。加一句 `.relative()` 就会冲掉调用方前面写的 `.absolute()`，浮钮掉回普通
+/// 排版、跑出可视区。
 pub trait WaveExt: StatefulInteractiveElement + ParentElement + Styled + Sized {
     /// 默认 4px 圆角、主题自适应色调的点击水波纹 + 移入选中波动。
     fn wave(self) -> Self {
-        self.relative().child(WaveLayer::new(px(4.0), None))
+        self.child(WaveLayer::new(px(4.0), None))
     }
 
     /// 指定圆角（轮廓微光贴合控件圆角）。
     fn wave_rounded(self, radius: Pixels) -> Self {
-        self.relative().child(WaveLayer::new(radius, None))
+        self.child(WaveLayer::new(radius, None))
     }
 
     /// 全圆角胶囊 / 圆形按钮（圆角自动钳到短边一半）。
     fn wave_full(self) -> Self {
-        self.relative()
-            .child(WaveLayer::new(px(FULL_RADIUS_SENTINEL), None))
+        self.child(WaveLayer::new(px(FULL_RADIUS_SENTINEL), None))
     }
 
     /// 指定圆角与专属波动色调（如危险按钮红、主按钮对比色）。
     fn wave_tint(self, radius: Pixels, tint: Hsla) -> Self {
-        self.relative().child(WaveLayer::new(radius, Some(tint)))
+        self.child(WaveLayer::new(radius, Some(tint)))
     }
 }
 
@@ -1671,6 +1674,22 @@ impl<T: StatefulInteractiveElement + ParentElement + Styled> WaveExt for T {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 终端的「回到底部」按钮、并排 diff 中间栏的按钮都是先 `.absolute()` 再挂波动的。
+    #[test]
+    fn 挂波动不改调用方的定位方式() {
+        use gpui::{InteractiveElement as _, div};
+
+        let floating = || div().id("button").absolute();
+        for mut button in [
+            floating().wave(),
+            floating().wave_rounded(px(4.0)),
+            floating().wave_full(),
+            floating().wave_tint(px(4.0), gpui::red()),
+        ] {
+            assert_eq!(button.style().position, Some(Position::Absolute));
+        }
+    }
 
     #[test]
     fn 最远顶点距离按实际落点算() {
