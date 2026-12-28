@@ -1552,8 +1552,11 @@ impl StreamLane {
 }
 
 /// 跟踪单个 Claude 回合内的 `stream_event` 内容块序号与文本/思考 ID 对账。
+///
+/// 会话记录（JSONL）里的消息与 stream-json 是同一套内容块，读记录那一路
+/// （[`super::subagent_transcript`]）也用它。
 #[derive(Default)]
-struct ClaudeStreamParser {
+pub(super) struct ClaudeStreamParser {
     turn_seq: u64,
     /// 主线的对账表。
     main: StreamLane,
@@ -1579,9 +1582,8 @@ struct ClaudeStreamParser {
     background_tasks: HashMap<String, BackgroundTaskKind>,
     /// 跨回合保留：`TaskCreate` / `TaskUpdate` 维护的任务清单（CLI 的清单是整个会话一份）。
     tasks: ClaudeTaskList,
-    /// 单测钉住的时钟（毫秒）；`None` 走系统时间。
-    #[cfg(test)]
-    clock_ms: Option<i64>,
+    /// 钉住的时钟（毫秒）：读记录时是那一行自己的时间戳，单测里是定值；`None` 走系统时间。
+    pub(super) clock_ms: Option<i64>,
 }
 
 impl ClaudeStreamParser {
@@ -1591,11 +1593,8 @@ impl ClaudeStreamParser {
     }
 
     fn now_ms(&self) -> i64 {
-        #[cfg(test)]
-        if let Some(t) = self.clock_ms {
-            return t;
-        }
-        chrono::Utc::now().timestamp_millis()
+        self.clock_ms
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
     }
 
     fn lane_mut(&mut self, parent_tool_use_id: Option<&str>) -> &mut StreamLane {
@@ -1660,7 +1659,7 @@ impl ClaudeStreamParser {
     /// 后台子代理（`run_in_background`）的调用立刻回「Async agent launched」，那只是发起回执：
     /// 行保持运行中、不记 179ms 这类发起耗时，也不显示回执正文；真正的回答、状态与耗时随之后的
     /// `task_notification` 并回这一行（见 [`Self::on_task_notification`]）。
-    fn on_tool_result(
+    pub(super) fn on_tool_result(
         &mut self,
         tool_use_id: &str,
         block: &Value,
@@ -1811,7 +1810,7 @@ impl ClaudeStreamParser {
     /// `system/task_notification`：后台子代理跑完（或失败 / 被停）。`summary` 就是它的最终回答，
     /// `usage.duration_ms` 是整趟耗时，一并回到发起它的那一行。前台子代理的通知不归这里管
     /// （它的回答随 tool_result 到）。
-    fn on_task_notification(&mut self, msg: &Value) -> Option<DriverEvent> {
+    pub(super) fn on_task_notification(&mut self, msg: &Value) -> Option<DriverEvent> {
         let tool_use_id = non_blank_str(msg.get("tool_use_id"))?;
         if !self.background_agents.remove(&tool_use_id) {
             return None;
@@ -1836,7 +1835,7 @@ impl ClaudeStreamParser {
         })
     }
 
-    fn reset_for_next_turn(&mut self) {
+    pub(super) fn reset_for_next_turn(&mut self) {
         self.turn_seq += 1;
         self.main = StreamLane::default();
         self.subagents.clear();
@@ -2016,7 +2015,7 @@ impl ClaudeStreamParser {
         }
     }
 
-    fn on_assistant_blocks(
+    pub(super) fn on_assistant_blocks(
         &mut self,
         blocks: &[Value],
         parent_tool_use_id: Option<&str>,
@@ -2310,9 +2309,12 @@ fn claude_retry_event(msg: &Value, now_ms: i64) -> DriverEvent {
 }
 
 /// `system/compact_boundary` → 「Context compacted」分隔行。`compact_metadata.pre_tokens` 是压缩前
-/// 的上下文大小，有的版本还带 `post_tokens`；都没有就只画文字。
-fn claude_compaction_notice(msg: &Value) -> DriverEvent {
-    let meta = msg.get("compact_metadata").unwrap_or(msg);
+/// 的上下文大小，有的版本还带 `post_tokens`；都没有就只画文字。会话记录里的同一条是驼峰写法。
+pub(super) fn claude_compaction_notice(msg: &Value) -> DriverEvent {
+    let meta = msg
+        .get("compact_metadata")
+        .or_else(|| msg.get("compactMetadata"))
+        .unwrap_or(msg);
     let read = |key: &str| meta.get(key).and_then(Value::as_u64);
     let sizes = CompactionSizes {
         before: read("pre_tokens").or_else(|| read("preTokens")),

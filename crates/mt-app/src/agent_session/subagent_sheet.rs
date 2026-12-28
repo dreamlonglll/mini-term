@@ -223,7 +223,9 @@ impl AgentSessionView {
             .chain(sub.meta.model.clone())
             .chain(sub.meta.total_tokens.map(subagent_tokens_text))
             .collect();
-        let stop_task = working.then(|| sub.meta.task_id.clone()).flatten();
+        let stop_task = (working && !self.read_only())
+            .then(|| sub.meta.task_id.clone())
+            .flatten();
         let stopping = stop_task
             .as_ref()
             .is_some_and(|id| self.subagent_sheet.stopping.contains(id));

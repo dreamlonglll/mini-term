@@ -10,6 +10,7 @@
 
 use crate::agent::AgentKind;
 use crate::monitor::{SessionIdentity, StatusEmitter};
+use crate::subagents::{PaneSubagents, SubagentEvent, SubagentInfo, SubagentTable};
 use crate::tracker::SessionTracker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -74,6 +75,10 @@ pub struct HookPayload {
     /// 事件在子代理里触发时的子代理 id（Claude Code / Codex；`session_id` 仍是主会话的）。
     /// 主会话的事件不带 —— `claude --agent x` 的主会话也只带 `agent_type`，别拿那个判
     pub agent_id: Option<String>,
+    /// 子代理类型（Claude，随 `agent_id` 一起带；主会话的见上）
+    pub agent_type: Option<String>,
+    /// 会话记录文件（Claude）。子代理里触发的事件带的也是主会话那份，子代理自己的由它推出来
+    pub transcript_path: Option<String>,
     /// grok 的同类标记：子代理里触发的事件带子代理类型，主会话的不带。
     /// grok 的 payload 是 camelCase，sidecar 原样转发
     #[serde(rename = "subagentType")]
@@ -190,7 +195,7 @@ const EXIT_IDLE_IGNORE_WINDOW: Duration = Duration::from_secs(3);
 /// `agy_subagent_settled` / `note_user_interrupt`）存在中间态窗口，且单次操作要反复加解锁。
 /// 收拢进同一把 `parking_lot::Mutex` 后，跨表变更天然原子一致。
 #[derive(Default)]
-struct HookTables {
+pub(crate) struct HookTables {
     last_hook_time: HashMap<u32, Instant>,
     last_hook_status: HashMap<u32, String>,
     /// pty → 当前会话身份；/clear 等换会话时随下一个 hook 事件自动刷新
@@ -226,6 +231,8 @@ struct HookTables {
     /// pty → hook payload 最近一次报的会话当前目录（去重用：只有变了才往上报
     /// [`crate::PaneCwd`]，见 [`HookState::cwd_differs`]）。
     last_cwd: HashMap<u32, String>,
+    /// pty → 这个会话派出去的子代理（见 [`crate::subagents`]）。
+    pub(crate) subagents: SubagentTable,
 }
 
 impl HookTables {
@@ -239,6 +246,7 @@ impl HookTables {
             || self.agy_deferred_stop.contains_key(&pty_id)
             || self.last_agent.contains_key(&pty_id)
             || self.last_cwd.contains_key(&pty_id)
+            || self.subagents.tracks(pty_id)
     }
 
     fn tracked_pty_upper_bound(&self) -> usize {
@@ -252,6 +260,7 @@ impl HookTables {
             .max(self.agy_deferred_stop.len())
             .max(self.last_agent.len())
             .max(self.last_cwd.len())
+            .max(self.subagents.tracked())
     }
 
     fn accepts_pty(&self, pty_id: u32) -> bool {
@@ -280,16 +289,17 @@ impl HookTables {
         self.last_agent.remove(&pty_id);
         self.last_osc_blocked.remove(&pty_id);
         self.last_cwd.remove(&pty_id);
+        self.subagents.drop_pty(pty_id);
     }
 }
 
 /// Hook 状态管理器，记录每个 PTY 的最后 hook 事件时间和状态
 #[derive(Clone)]
 pub struct HookState {
-    tables: Arc<Mutex<HookTables>>,
-    /// 串行化权威状态入口（HTTP hook / OSC 7501 / 用户打断），防止同一 pane 的状态表更新
-    /// 与 `StatusEmitter` 发射顺序在并发下交错撕裂。
-    dispatch_lock: Arc<Mutex<()>>,
+    pub(crate) tables: Arc<Mutex<HookTables>>,
+    /// 串行化权威状态入口（HTTP hook / OSC 7501 / 用户打断 / 子代理轮询），防止同一 pane 的
+    /// 状态表更新与 `StatusEmitter` 发射顺序在并发下交错撕裂。
+    pub(crate) dispatch_lock: Arc<Mutex<()>>,
     port: Arc<Mutex<u16>>,
     /// 保存运行中的 server 句柄，供运行时停止以及 `with_server_lock` 与启停串行化
     server: Arc<Mutex<Option<Arc<ServerHandle>>>>,
@@ -395,6 +405,11 @@ impl HookState {
     #[cfg(test)]
     pub(crate) fn cwd_of(&self, pty_id: u32) -> Option<String> {
         self.tables.lock().last_cwd.get(&pty_id).cloned()
+    }
+
+    /// 这个 pane 的会话派出去的子代理，按开跑先后排。
+    pub fn subagents_of(&self, pty_id: u32) -> Vec<SubagentInfo> {
+        self.tables.lock().subagents.list(pty_id)
     }
 
     /// 更新指定 PTY 的 hook 状态
@@ -936,6 +951,93 @@ pub fn note_user_interrupt(
     }
     emitter.emit_if_changed(pty_id, "ai-idle", Some("Interrupt"), agent);
     tracing::info!("[hook-server] pty_id={} 用户打断 -> ai-idle", pty_id);
+}
+
+/// 用户在这个 pane 里键入了：正等批准的子代理算处理过了（与 pane 自己的黄灯同一口径，
+/// 上层在清黄灯的同一处调）。
+pub fn acknowledge_subagents(hook_state: &HookState, emitter: &StatusEmitter, pty_id: u32) {
+    // 绝大多数键入都没有子代理在等：先不拿派发锁看一眼
+    if !hook_state.tables.lock().subagents.tracks(pty_id) {
+        return;
+    }
+    let _dispatch_guard = hook_state.dispatch_lock.lock();
+    let changed = hook_state.tables.lock().subagents.acknowledge(pty_id);
+    if changed {
+        notify_subagents(hook_state, emitter, pty_id);
+    }
+}
+
+/// 把某个 pane 此刻的整份子代理名册交给上层。
+fn notify_subagents(hook_state: &HookState, emitter: &StatusEmitter, pty_id: u32) {
+    emitter.notify_subagents(PaneSubagents {
+        pty_id,
+        subagents: hook_state.subagents_of(pty_id),
+    });
+}
+
+/// 撤掉全部子代理名册。关掉 hook 时用:起止都靠 hook 报,之后再也等不到收尾,留着就一直亮。
+fn forget_all_subagents(hook_state: &HookState, emitter: &StatusEmitter) {
+    let _dispatch_guard = hook_state.dispatch_lock.lock();
+    let dropped = hook_state.tables.lock().subagents.drop_all();
+    for pty_id in dropped {
+        notify_subagents(hook_state, emitter, pty_id);
+    }
+}
+
+/// 一条事件里与子代理有关的部分落进名册（见 [`crate::subagents`]），变了就通知上层。
+///
+/// 只认 Claude：Codex 的子代理也带 `agent_id`，但没注册它的起止事件 —— 记进来就只会亮、不会灭。
+fn note_subagents(
+    payload: &HookPayload,
+    event: &str,
+    pty_id: u32,
+    hook_state: &HookState,
+    emitter: &StatusEmitter,
+) {
+    if AgentKind::from_session_agent(payload.agent.as_deref()) != Some(AgentKind::Claude) {
+        return;
+    }
+    let non_empty = |s: &Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_string);
+    let Some(session_id) = non_empty(&payload.session_id) else {
+        return;
+    };
+    let changed = if let Some(agent_id) = non_empty(&payload.agent_id) {
+        let (known_cwd, main_cwd) = {
+            let tables = hook_state.tables.lock();
+            (
+                tables.subagents.cwd_of(pty_id, &agent_id),
+                tables.last_cwd.get(&pty_id).cloned(),
+            )
+        };
+        let ev = SubagentEvent::new(
+            event,
+            &agent_id,
+            &session_id,
+            payload.agent_type.as_deref(),
+            payload.cwd.as_deref(),
+            known_cwd.as_deref(),
+            payload.transcript_path.as_deref(),
+        );
+        let mut tables = hook_state.tables.lock();
+        tables.subagents.note(pty_id, ev, main_cwd.as_deref())
+    } else {
+        let mut tables = hook_state.tables.lock();
+        let waiting = event == "Notification"
+            && payload.notification_type.as_deref() == Some("permission_prompt")
+            && payload
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| tables.subagents.note_waiting_at(pty_id, cwd));
+        let moved = payload.transcript_path.as_deref().is_some_and(|main| {
+            tables
+                .subagents
+                .follow_main_transcript(pty_id, &session_id, main)
+        });
+        waiting || moved
+    };
+    if changed {
+        notify_subagents(hook_state, emitter, pty_id);
+    }
 }
 
 /// 消费一条从 PTY 字节流解析出来的 OSC 7501（Program Status Protocol）状态上报。
@@ -1797,6 +1899,11 @@ fn handle_hook_payload(
             hook_state.mark_session_ended(pty_id, sid);
         }
         let was_last = hook_state.end_session(pty_id, payload.session_id.as_deref());
+        // 会话没了，它派出去的子代理名册一起撤（`/clear` 之后旧会话的事件都被墓碑挡掉，留着
+        // 就再也等不到它们的收尾）
+        let mut subagents_dropped = payload.session_id.as_deref().is_some_and(|sid| {
+            hook_state.tables.lock().subagents.drop_session(pty_id, sid)
+        });
         if payload.reason.as_deref() == Some("clear") {
             // /clear 换会话不是退出：紧随其后的 SessionStart 会带新
             // session id 刷新状态，这里只靠墓碑挡住旧会话的迟到事件
@@ -1818,6 +1925,7 @@ fn handle_hook_payload(
             // 到轮询，同时清输入检测的 AI 会话标记——双击 Ctrl+C
             // 间隔超窗漏检时靠这里自愈
             let had_cwd = hook_state.has_cwd(pty_id);
+            subagents_dropped |= hook_state.tables.lock().subagents.drop_pty(pty_id);
             hook_state.remove(pty_id);
             tracker.clear_ai_session(pty_id);
             emitter.emit_if_changed(pty_id, "idle", Some("SessionEnd"), None);
@@ -1830,6 +1938,9 @@ fn handle_hook_payload(
                 pty_id,
                 payload.reason
             );
+        }
+        if subagents_dropped {
+            notify_subagents(hook_state, emitter, pty_id);
         }
     } else {
         // 已结束会话的迟到事件直接丢弃：hook 脚本是独立进程，
@@ -1893,6 +2004,7 @@ fn handle_hook_payload(
                 cwd: Some(cwd.to_string()),
             });
         }
+        note_subagents(&payload, event, pty_id, hook_state, emitter);
         // agy 主会话的事件:`Stop(fullyIdle=false)` 记下延后的完成,其余任何事件
         // (继续干活 / 自己的 fullyIdle=true 收尾)都让它作废
         if payload.agent.as_deref().and_then(AgentKind::parse) == Some(AgentKind::Agy) {
@@ -2131,6 +2243,7 @@ pub fn set_hook_server_enabled(
         }
     } else if hook_state.is_server_running() {
         stop_hook_server(hook_state, data_dir);
+        forget_all_subagents(hook_state, emitter);
     }
     Ok(())
 }
@@ -3816,6 +3929,7 @@ mod tests {
     struct CwdSeen {
         cwds: parking_lot::Mutex<Vec<Option<String>>>,
         identities: parking_lot::Mutex<Vec<(String, Option<String>)>>,
+        rosters: parking_lot::Mutex<Vec<Vec<SubagentInfo>>>,
     }
 
     impl crate::StatusSink for Arc<CwdSeen> {
@@ -3828,6 +3942,10 @@ mod tests {
         fn cwd_changed(&self, change: crate::PaneCwd) {
             assert_eq!(change.pty_id, CwdBench::PTY);
             self.cwds.lock().push(change.cwd);
+        }
+        fn subagents_changed(&self, change: PaneSubagents) {
+            assert_eq!(change.pty_id, CwdBench::PTY);
+            self.rosters.lock().push(change.subagents);
         }
     }
 
@@ -3874,6 +3992,24 @@ mod tests {
 
         fn cwds(&self) -> Vec<Option<String>> {
             self.seen.cwds.lock().clone()
+        }
+
+        /// 子代理 `id` 触发的一条事件(会话记录在台子的 `s-1.jsonl`)。
+        fn send_sub(&self, event: &str, id: &str, cwd: &str) {
+            let extra = serde_json::json!({
+                "agent_id": id,
+                "agent_type": "general-purpose",
+                "transcript_path": self.root.join("s-1.jsonl").to_string_lossy(),
+            });
+            self.send(event, cwd, extra);
+        }
+
+        /// 取走这期间往上报的每一份名册,缩成 `(id, 阶段)`。
+        fn take_rosters(&self) -> Vec<Vec<(String, crate::SubagentPhase)>> {
+            std::mem::take(&mut *self.seen.rosters.lock())
+                .into_iter()
+                .map(|list| list.into_iter().map(|s| (s.agent_id, s.phase)).collect())
+                .collect()
         }
     }
 
@@ -3956,6 +4092,137 @@ mod tests {
         // 主会话真进了某个子代理的 worktree(去验收 / 合并):照常跟过去
         main("PostToolUse", &wt_a);
         assert_eq!(bench.state.cwd_of(CwdBench::PTY), Some(wt_a));
+    }
+
+    /// 子代理名册从 payload 一路走到上层:几个并行的同时在册,各自的起止 / 等批准各报一次,
+    /// 工具事件不重复报;会话结束时报一份空的,换会话(`/clear`)同样撤掉。
+    #[test]
+    fn subagent_roster_is_reported_as_it_changes() {
+        use crate::SubagentPhase::*;
+        let bench = CwdBench::new("roster");
+        let root = bench.dir("");
+        let wt_a = bench.dir(".claude/worktrees/agent-a1");
+        let wt_b = bench.dir(".claude/worktrees/agent-b2");
+        let main = |event: &str| bench.send(event, &root, serde_json::json!({}));
+
+        main("SessionStart");
+        main("PreToolUse");
+        assert!(bench.take_rosters().is_empty());
+        bench.send_sub("SubagentStart", "a1", &wt_a);
+        bench.send_sub("SubagentStart", "b2", &wt_b);
+        bench.send_sub("PreToolUse", "a1", &wt_a);
+        bench.send_sub("PostToolUse", "b2", &wt_b);
+        assert_eq!(
+            bench.take_rosters(),
+            [
+                vec![("a1".to_string(), Running)],
+                vec![("a1".to_string(), Running), ("b2".to_string(), Running)],
+            ]
+        );
+        let first = bench.state.subagents_of(CwdBench::PTY).remove(0);
+        assert_eq!(first.cwd, wt_a);
+        assert!(first.isolated);
+        assert_eq!(
+            first.transcript,
+            Some(bench.root.join("s-1/subagents/agent-a1.jsonl"))
+        );
+
+        // 等批准 → 用户键入 → 做完
+        bench.send_sub("PermissionRequest", "b2", &wt_b);
+        acknowledge_subagents(&bench.state, &bench.emitter, CwdBench::PTY);
+        acknowledge_subagents(&bench.state, &bench.emitter, CwdBench::PTY);
+        bench.send_sub("SubagentStop", "b2", &wt_b);
+        let b2: Vec<_> = bench
+            .take_rosters()
+            .into_iter()
+            .map(|r| r[1].1)
+            .collect();
+        assert_eq!(b2, [NeedsYou, Running, Done]);
+
+        // `/clear`:旧会话派出去的撤掉;迟到的事件被墓碑挡住,不会再冒出来
+        bench.send("SessionEnd", &root, serde_json::json!({ "reason": "clear" }));
+        assert_eq!(bench.take_rosters(), [vec![]]);
+        bench.send_sub("PreToolUse", "a1", &wt_a);
+        assert!(bench.take_rosters().is_empty());
+
+        // 新会话再派一个,然后退出
+        let second = serde_json::json!({ "session_id": "s-2" });
+        bench.send("SessionStart", &root, second.clone());
+        let extra = serde_json::json!({ "session_id": "s-2", "agent_id": "c3" });
+        bench.send("SubagentStart", &wt_a, extra);
+        bench.send("SessionEnd", &root, second);
+        assert_eq!(
+            bench.take_rosters(),
+            [vec![("c3".to_string(), Running)], vec![]]
+        );
+    }
+
+    /// 只认 Claude:Codex 的子代理也带 `agent_id`,但没有起止事件可注册,记进来灯就再也不灭。
+    #[test]
+    fn only_claude_subagents_enter_the_roster() {
+        let bench = CwdBench::new("claude-only");
+        let wt = bench.dir("wt");
+        let codex = serde_json::json!({ "agent": "codex", "agent_id": "t-2" });
+        bench.send("PreToolUse", &wt, codex);
+        assert!(bench.take_rosters().is_empty());
+        // 目录不存在的不收(端点没有鉴权)
+        let gone = bench.root.join("gone").to_string_lossy().into_owned();
+        bench.send_sub("SubagentStart", "a1", &gone);
+        assert!(bench.take_rosters().is_empty());
+    }
+
+    /// 轮询那一路:被打断的子代理没有 hook,看记录收掉;pane 里已经没有 AI 会话了(进程被杀、
+    /// 没发 SessionEnd)整份撤掉。
+    #[test]
+    fn poll_settles_interrupted_subagents_and_dead_panes() {
+        use crate::SubagentPhase::*;
+        let bench = CwdBench::new("poll");
+        let root = bench.dir("");
+        let wt = bench.dir("wt");
+        bench.dir("s-1/subagents");
+        bench.send("SessionStart", &root, serde_json::json!({}));
+        bench.send_sub("SubagentStart", "a1", &wt);
+        bench.take_rosters();
+        let poll = |status: &'static str| {
+            crate::subagents::poll(&bench.state, &bench.emitter, |_| status.to_string())
+        };
+        poll("ai-working");
+        assert!(bench.take_rosters().is_empty(), "什么都没变就不通知");
+
+        let transcript = bench.root.join("s-1/subagents/agent-a1.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","message":{"content":"go"}}"#,
+                "\n",
+                r#"{"type":"user","message":{"content":"[Request interrupted by user]"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        poll("ai-idle");
+        poll("ai-idle");
+        assert_eq!(bench.take_rosters(), [vec![("a1".to_string(), Stopped)]]);
+
+        poll("idle");
+        poll("idle");
+        assert_eq!(bench.take_rosters(), [vec![]]);
+        assert!(bench.state.subagents_of(CwdBench::PTY).is_empty());
+    }
+
+    /// 运行中关掉 hook:之后再也等不到子代理的收尾,名册当场撤掉。
+    #[test]
+    fn turning_hooks_off_clears_the_rosters() {
+        let bench = CwdBench::new("hooks-off");
+        let root = bench.dir("");
+        let wt = bench.dir("wt");
+        bench.send("SessionStart", &root, serde_json::json!({}));
+        bench.send_sub("SubagentStart", "a1", &wt);
+        bench.take_rosters();
+        forget_all_subagents(&bench.state, &bench.emitter);
+        forget_all_subagents(&bench.state, &bench.emitter);
+        assert_eq!(bench.take_rosters(), [vec![]]);
+        assert!(bench.state.subagents_of(CwdBench::PTY).is_empty());
     }
 
     /// 「在不在子代理里」各家的判据:Claude / Codex 是 `agent_id`(`claude --agent x` 的主会话

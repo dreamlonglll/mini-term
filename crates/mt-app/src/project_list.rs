@@ -2752,9 +2752,10 @@ impl ProjectList {
                 ProjectFilterMode::All => true,
                 ProjectFilterMode::Remote => crate::ssh_conn::is_remote_project(p),
                 ProjectFilterMode::AiActive => {
-                    let st = store.project_state(pid);
-                    let light = st.map(|s| s.highest_light()).unwrap_or_default();
-                    let needs = st.map(|s| s.needs_attention).unwrap_or(false);
+                    let light = store.project_light_with_links(pid);
+                    let needs = store
+                        .project_state(pid)
+                        .is_some_and(|s| s.needs_attention);
                     is_ai_active_project(light, needs, active_id == Some(pid))
                 }
             }
@@ -4746,8 +4747,11 @@ impl ProjectList {
             if is_desc_active {
                 summary.contains_active = true;
             }
+            // 与行上那颗灯同一口径:关联进来的 pane、在里面干活的子代理都算
+            summary.light = summary
+                .light
+                .max(store.project_light_with_links(desc_id));
             if let Some(st) = store.project_state(desc_id) {
-                summary.light = summary.light.max(st.highest_light());
                 if shows_done_tag(st.needs_attention, is_desc_active) {
                     summary.has_done = true;
                 }
@@ -5438,9 +5442,10 @@ impl ProjectList {
                 if crate::ssh_conn::is_remote_project(p) {
                     rem_cnt += 1;
                 }
-                let st = store.project_state(&p.id);
-                let light = st.map(|s| s.highest_light()).unwrap_or_default();
-                let needs = st.map(|s| s.needs_attention).unwrap_or(false);
+                let light = store.project_light_with_links(&p.id);
+                let needs = store
+                    .project_state(&p.id)
+                    .is_some_and(|s| s.needs_attention);
                 if is_ai_active_project(light, needs, active_id == Some(p.id.as_str())) {
                     ai_cnt += 1;
                 }

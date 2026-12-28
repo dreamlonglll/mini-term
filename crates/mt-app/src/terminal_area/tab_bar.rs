@@ -467,7 +467,7 @@ impl TerminalArea {
         }
 
         // worktree 项目的宿主组里拼进来的关联页签(见 `store::worktree_link`):排在最前面,
-        // 换成只读的关联胶囊画(不能拖、没有 ×、带「关联」徽标)
+        // 换成只读的关联胶囊画(不能拖、没有 ×、带「关联」/「子代理」徽标)
         let linked = linked_owners(store, project_id, leaf_id, panes);
         // 有关联页签的这一组,「+」点出来的归本 worktree 项目(不是那些页签的属主):提示里点明
         let linked_new_tip = (!linked.is_empty()).then(|| {
@@ -481,7 +481,8 @@ impl TerminalArea {
         for (idx, pane) in panes.iter().enumerate() {
             let is_active = pane.id == active.id;
             if let Some(owner) = linked.get(&pane.id) {
-                let mut spec = LinkedChip::collect(store, pane, project_id, owner.clone());
+                let mut spec =
+                    LinkedChip::collect(store, pane, project_id, owner.project_id.clone());
                 spec.is_active = is_active;
                 spec.elevated = is_active && leaf_focus != LeafFocus::Unfocused;
                 spec.underline = leaf_focus == LeafFocus::Focused;

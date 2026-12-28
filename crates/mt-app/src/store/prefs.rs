@@ -233,6 +233,8 @@ impl AppStore {
     ///
     /// codex 批准后直到 PostToolUse 没有任何 hook 事件,不清会误挂整个执行期。
     pub fn clear_pane_attention_by_pty(&mut self, pty_id: u32, cx: &mut Context<Self>) {
+        // 等批准的可能是它派出去的子代理:那几行的黄灯同一口径
+        self.acknowledge_subagents(pty_id);
         let mut changed = false;
         for state in self.project_states.values_mut() {
             if let Some(pane) = state.pane_by_pty_mut(pty_id)

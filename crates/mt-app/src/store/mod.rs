@@ -33,6 +33,7 @@
 //!  ├─ ssh.rs      SSH 连接表、远程项目、「关联 SSH」、断线重连
 //!  ├─ layout.rs   项目级终端面板、三栏与抽屉、文件树展开、布局与配置落盘
 //!  ├─ events.rs   类型化变更事件(`StoreEvent`)、改完即发的收口、各观察者的过滤判定
+//!  ├─ subagents.rs 主会话派出去的子代理:worktree 行亮灯与只读页签
 //!  ├─ reopen.rs   已关闭终端栈与「重新打开已关闭的终端」(纯逻辑与单测同住)
 //!  └─ pure.rs     无 `self` 的纯函数与它们的类型,连同全部单测
 //! ```
@@ -40,7 +41,7 @@
 //! `AppStore` 的字段一律私有,子模块靠「私有项对后代模块可见」直接读写 ——
 //! 拆分没有放宽任何字段的可见性。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -75,6 +76,7 @@ mod projects;
 mod pure;
 mod reopen;
 mod ssh;
+mod subagents;
 mod worktree_link;
 
 pub(crate) use mt_app_core::{config_writer, layout_writer};
@@ -187,6 +189,11 @@ pub struct AppStore {
     /// 动画才接得上(见 `worktree_link::AppStore::display_layout`)。`display_layout` 是读路径
     /// (渲染时调),所以包一层 `RefCell`。
     linked_host_ids: std::cell::RefCell<HashMap<String, String>>,
+    /// ptyId → 这条终端里的会话派出去的子代理(hook 上报,整份替换,见 `subagents` 模块)。
+    /// **纯运行时,不落盘**。有序:几个终端都往同一个 worktree 派了子代理时,页签次序要稳定。
+    subagents: BTreeMap<u32, Vec<mt_ai::SubagentInfo>>,
+    /// 开着的子代理只读视图,末尾是最近看过的(视图实体与 GUI 会话同住 `agent_views`)。
+    open_subagents: Vec<subagents::OpenSubagent>,
 
     next_pty_id: u32,
     ai: AiBridge,
@@ -428,6 +435,8 @@ impl AppStore {
             ai_cwds: HashMap::new(),
             linked_front: HashMap::new(),
             linked_host_ids: Default::default(),
+            subagents: BTreeMap::new(),
+            open_subagents: Vec::new(),
             next_pty_id: 1,
             ai,
             // 真正的配色在 `apply_theme_from_config` 里装配(要 `&mut App` 取系统

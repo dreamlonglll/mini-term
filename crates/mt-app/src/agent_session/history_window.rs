@@ -302,7 +302,7 @@ impl AgentSessionView {
         let next = self.project_rows_for_state(&st, now_ms);
         let len = next.len();
         self.set_cached_rows(next);
-        self.last_seen_revision = self.manager.session_revision(&self.id);
+        self.last_seen_revision = self.revision();
         self.scroller_state.update(cx, |sc, cx| sc.reset(len, cx));
         if self.find_bar_open {
             self.recompute_find_matches(false, cx);

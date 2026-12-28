@@ -358,7 +358,8 @@ impl TerminalArea {
 
     /// 键盘焦点落空(拿着焦点的终端 / 页签被关掉、弹窗把焦点还给了已经关掉的终端)之后接回来。
     /// Workspace 的 `on_focus_lost` 转过来,终端页与覆盖物两条判据由它带进来,去处见
-    /// [`lost_focus_handoff`]:活动项目里该操作的那个终端,一个都不剩就落到 [`Self::focus_sink`]
+    /// [`lost_focus_handoff`]:活动项目里此刻看得见、该拿键盘的那个 pane
+    /// ([`AppStore::active_visible_pane`]),一个都不剩就落到 [`Self::focus_sink`]
     /// —— 不能落空:落空时按键从窗口根派发,Workspace 那一层的快捷键一个都收不到。
     pub fn restore_lost_focus(
         &mut self,
@@ -369,23 +370,18 @@ impl TerminalArea {
     ) {
         let (project_id, pane) = {
             let store = self.store.read(cx);
-            let project_id = store.active_project_id.clone();
-            let pane = project_id.as_deref().and_then(|project_id| {
-                let pane_id = store.active_pane_id(project_id)?;
-                let has_view = store
-                    .project_state(project_id)
-                    .and_then(|s| s.pane(&pane_id))
-                    .is_some_and(|p| {
-                        if let Some(sid) = p.agent_session_id.as_ref() {
-                            store.agent_view(sid).is_some()
-                        } else {
-                            p.pty_id
-                                .is_some_and(|pty_id| store.terminal(pty_id).is_some())
-                        }
-                    });
-                Some((pane_id, has_view))
-            });
-            (project_id, pane)
+            match store.active_visible_pane() {
+                Some((owner, pane)) => {
+                    let has_view = if let Some(sid) = pane.agent_session_id.as_ref() {
+                        store.agent_view(sid).is_some()
+                    } else {
+                        pane.pty_id
+                            .is_some_and(|pty_id| store.terminal(pty_id).is_some())
+                    };
+                    (Some(owner), Some((pane.id, has_view)))
+                }
+                None => (None, None),
+            }
         };
         match lost_focus_handoff(terminal_page, overlay_open, pane) {
             FocusHandoff::Pane(pane_id) => {

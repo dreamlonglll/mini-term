@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity, Window};
 use mt_app_core::agent_session::{AgentDriverKind, AgentSessionId, AgentThreadState};
+use mt_app_core::subagent_tabs::parse_subagent_session_id;
 use mt_service::agent_session::{AgentManagerEvent, AgentSessionManager};
 
 use crate::agent_session::{AgentSessionView, AgentViewEvent};
@@ -150,6 +151,12 @@ impl AppStore {
     ///
     /// 若会话尚未挂载进 `project_states`（例如独立视图单测），视作可见以免阻断测试。
     pub fn is_agent_pane_visible(&self, id: &AgentSessionId) -> bool {
+        // 子代理页签不在任何布局里,只可能摆在活动 worktree 项目的宿主组前面(见 `subagents` 模块)
+        if parse_subagent_session_id(id).is_some() {
+            return self
+                .active_linked_shown_pane()
+                .is_some_and(|p| p.agent_session_id.as_ref() == Some(id));
+        }
         let Some((project_id, pane_id)) = self.find_agent_pane(id) else {
             return true;
         };
@@ -207,9 +214,11 @@ impl AppStore {
     pub fn visible_agent_sessions(&self) -> Vec<AgentSessionId> {
         let mut out = self.visible_own_agent_sessions();
         // worktree 项目的「关联」页签组里正显示着的那个(见 `worktree_link`)
+        // (子代理页签不是会话,管理器那边没有它)
         if let Some(sid) = self
             .active_linked_shown_pane()
             .and_then(|p| p.agent_session_id)
+            .filter(|sid| parse_subagent_session_id(sid).is_none())
             && !out.contains(&sid)
         {
             out.push(sid);
@@ -281,6 +290,9 @@ impl AppStore {
         if let Some(existing) = self.agent_views.get(id) {
             return Some(existing.clone());
         }
+        if parse_subagent_session_id(id).is_some() {
+            return self.ensure_subagent_view(id, window, cx);
+        }
         if !self.agent_summaries.contains_key(id) && self.agent_manager.snapshot(id).is_none() {
             return None;
         }
@@ -321,6 +333,10 @@ impl AppStore {
 
     /// 焦点进入某个 GUI Agent Session 视图：同步逻辑焦点与未看绿点，不抢动键盘焦点本身。
     pub fn note_agent_focused(&mut self, id: &AgentSessionId, cx: &mut Context<Self>) {
+        if parse_subagent_session_id(id).is_some() {
+            self.note_subagent_focused(id, cx);
+            return;
+        }
         let Some((project_id, pane_id)) = self.find_agent_pane(id) else {
             return;
         };

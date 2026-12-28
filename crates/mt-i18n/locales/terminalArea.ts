@@ -17,6 +17,8 @@ export const terminalArea = {
     linkedTabTip: "关联自「{project}」：其中的 AI 正在本 worktree 中工作，与「{project}」里的是同一个终端 / 会话\n{path}",
     showInOwner: "到「{project}」中查看",
     linkedNewTip: "在「{project}」中新建终端 / AI 会话",
+    subagentTabLabel: "子代理",
+    subagentTabTip: "{name}\n「{project}」里的会话派到本 worktree 的子代理，内容只读\n{path}",
   },
   en: {
     terminal: "Terminal",
@@ -36,5 +38,7 @@ export const terminalArea = {
     linkedTabTip: "Linked from \"{project}\": its AI is working in this worktree. Same terminal / session as in \"{project}\"\n{path}",
     showInOwner: "Show in \"{project}\"",
     linkedNewTip: "New terminal / AI session in \"{project}\"",
+    subagentTabLabel: "Subagent",
+    subagentTabTip: "{name}\nSubagent sent to this worktree by a session in \"{project}\" (read-only)\n{path}",
   },
 } as const;

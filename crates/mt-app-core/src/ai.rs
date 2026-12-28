@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::channel::mpsc::{self, UnboundedSender};
-use mt_ai::{AiPerception, PaneCwd, SessionIdentity, StatusChange, StatusSink};
+use mt_ai::{
+    AiPerception, PaneCwd, PaneSubagents, SessionIdentity, StatusChange, StatusSink,
+};
 use parking_lot::Mutex;
 
 /// 后台线程送上来的 AI 事件。
@@ -27,6 +29,8 @@ pub enum AiEvent {
     Session(SessionIdentity),
     /// hook 上报的 AI 会话当前目录变化(pane 据此关联到 worktree 项目)。
     Cwd(PaneCwd),
+    /// 某个 pane 的会话派出去的子代理变了(整份名册)。
+    Subagents(PaneSubagents),
 }
 
 struct ChannelSink {
@@ -44,6 +48,10 @@ impl StatusSink for ChannelSink {
 
     fn cwd_changed(&self, change: PaneCwd) {
         let _ = self.tx.unbounded_send(AiEvent::Cwd(change));
+    }
+
+    fn subagents_changed(&self, change: PaneSubagents) {
+        let _ = self.tx.unbounded_send(AiEvent::Subagents(change));
     }
 }
 

@@ -12,6 +12,7 @@ pub mod codex;
 pub mod manager;
 pub mod pi;
 pub mod store;
+pub mod subagent_transcript;
 pub mod transport;
 
 pub use manager::{
@@ -20,4 +21,5 @@ pub use manager::{
     SubmissionRoute,
 };
 pub use store::{AgentSessionDb, TurnsPage, WriteStats};
+pub use subagent_transcript::{SubagentTranscript, TranscriptGoal, TranscriptWatch};
 pub use transport::{probe_available_drivers, probe_available_drivers_in};

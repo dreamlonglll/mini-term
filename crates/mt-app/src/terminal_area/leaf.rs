@@ -732,6 +732,15 @@ impl TerminalArea {
                 store.ensure_agent_view(&sid, window, cx);
             });
         }
+        // 子代理视图只留最近看过的几个:正画着的这个记成最近
+        if let Some(sid) = active.agent_session_id.as_ref()
+            && !self.rendering_exit
+            && self.store.read(cx).subagent_view_is_stale(sid)
+        {
+            let sid = sid.clone();
+            self.store
+                .update(cx, |store, _| store.touch_subagent_view(&sid));
+        }
 
         let store = self.store.read(cx);
         let body = if let Some(sid) = active.agent_session_id.as_ref() {
@@ -781,8 +790,7 @@ impl TerminalArea {
         // 树里,按 pane 操作的入口(聚焦 / 拖文件写入)要按属主找它;按组操作的入口(最大化 /
         // pane 拖进来分屏并组)锚点换成本组自己的活动页签 —— 拿关联 pane 当锚点在本项目里找不到
         let linked_owner = linked_owners(store, project_id, leaf_id, panes).remove(&active.id);
-        let active_linked = linked_owner.is_some();
-        let (active_owner, own_anchor) = if let Some(owner) = linked_owner {
+        let (active_owner, own_anchor) = if let Some(owner) = linked_owner.as_ref() {
             let own_active = store
                 .project_state(project_id)
                 .and_then(|s| s.active_layout())
@@ -792,7 +800,7 @@ impl TerminalArea {
                     SplitNode::Split { .. } => None,
                 })
                 .unwrap_or_else(|| active.id.clone());
-            (owner, own_active)
+            (owner.project_id.clone(), own_active)
         } else {
             (project_id.to_string(), active.id.clone())
         };
@@ -806,7 +814,7 @@ impl TerminalArea {
         // tab 栏 = 本体 + 右侧控件簇,外面再包一层落点层(理由见那个方法)。摆着关联页签时控件簇
         // (查找 / 分屏 / 关组……)作用的是本组自己被盖住的那页,换成一颗跳回属主的 `↗`
         let mut bar = self.render_leaf_tab_bar(panes, active, project_id, leaf_id, dragging, cx);
-        bar = if active_linked {
+        bar = if let Some(owner) = linked_owner.as_ref() {
             bar.child(
                 div()
                     .ml_auto()
@@ -814,7 +822,7 @@ impl TerminalArea {
                     .flex()
                     .items_center()
                     .px(px(CTRL_CLUSTER_PAD))
-                    .child(self.linked_jump_button(leaf_id, &active_owner, &active_id, cx)),
+                    .child(self.linked_jump_button(leaf_id, owner, cx)),
             )
         } else {
             bar.child(self.render_leaf_controls(panes, active, project_id, leaf_id, cx))

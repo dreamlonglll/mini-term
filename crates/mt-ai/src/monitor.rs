@@ -15,6 +15,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use crate::hook_server::HookState;
+use crate::subagents::{self, PaneSubagents};
 use crate::tracker::SessionTracker;
 
 /// 一次状态变化。字段与原 `PtyStatusChangePayload` 完全一致
@@ -79,6 +80,9 @@ pub trait StatusSink: Send + Sync {
 
     /// hook 上报的 AI 会话当前目录变化(见 [`PaneCwd`])。默认 no-op。
     fn cwd_changed(&self, _change: PaneCwd) {}
+
+    /// 某个 pane 的子代理名册变了(整份,见 [`crate::subagents`])。默认 no-op。
+    fn subagents_changed(&self, _change: PaneSubagents) {}
 }
 
 impl<F> StatusSink for F
@@ -182,6 +186,11 @@ impl StatusEmitter {
     /// 当前目录变化的直通口(去重在 hook server 的表里做,这里不再比)。
     pub fn notify_cwd(&self, change: PaneCwd) {
         self.sink.cwd_changed(change);
+    }
+
+    /// 子代理名册变化的直通口(变没变由名册自己判)。
+    pub fn notify_subagents(&self, change: PaneSubagents) {
+        self.sink.subagents_changed(change);
     }
 
     /// 上次发给 UI 的成因。停摆兜底用它避让「正等用户批准」的 pane：
@@ -498,6 +507,10 @@ fn poll_pane(
     emitter.emit_if_changed(pty_id, &status, cause, agent);
 }
 
+/// 每隔几轮看一次子代理的记录(500ms 一轮):被打断的子代理不发任何 hook,只能从记录里看出来,
+/// 灯晚两秒灭看不出来,不必每轮都去 stat。
+const SUBAGENT_POLL_ROUNDS: u32 = 4;
+
 /// 活着的 pane id 列表。原实现直接问 `PtyManager::get_pty_ids()`;本 crate 不认识
 /// PTY,由上层注入(mt-ai 不依赖 mt-pty 是迁移契约里的硬约束)。
 pub type PaneListFn = Box<dyn Fn() -> Vec<u32> + Send>;
@@ -509,6 +522,7 @@ pub fn start_monitor(
     live_panes: PaneListFn,
 ) {
     thread::spawn(move || {
+        let mut round = 0u32;
         loop {
             let pty_ids = live_panes();
 
@@ -517,6 +531,13 @@ pub fn start_monitor(
             }
 
             emitter.retain(&pty_ids);
+
+            round = round.wrapping_add(1);
+            if round.is_multiple_of(SUBAGENT_POLL_ROUNDS) {
+                subagents::poll(&hook_state, &emitter, |id| {
+                    resolve_status(&hook_state, &tracker, id)
+                });
+            }
 
             let sleep_ms = if pty_ids.is_empty() { 2000 } else { 500 };
             thread::sleep(Duration::from_millis(sleep_ms));

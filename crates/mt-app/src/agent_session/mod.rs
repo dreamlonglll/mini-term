@@ -5,7 +5,8 @@
 //! AgentSessionView
 //!  ├─ Timeline (ChatScroller 虚拟列表 + 居中对话流 + 增量冻结 Markdown + 聚合 WorkLog + 右侧导航 rail
 //!  │            + 「回到最新」32px 圆钮；最小高度 clamp(20, 40%, 65) 个 spacing 单位)
-//!  ├─ Dock (分级收缩：任务清单 / diff / 交互卡 / 引用条 / 排队卡 / 输入框；有待处理交互时卡片顶替输入框)
+//!  ├─ Dock (分级收缩：任务清单 / diff / 交互卡 / 引用条 / 排队卡 / 输入框；有待处理交互时卡片顶替输入框，
+//!  │        子代理的只读页签没有输入框，换成一行说明，见 `subagent_view`)
 //!  ├─ Header (24px 透明叠加条，只有右侧 ⚙ 聊天设置下拉菜单钮)
 //!  ├─ ChatFindBar (可选 Ctrl+F 会话内查找条)
 //!  └─ Overlays (Rewind 确认浮层 / 拖拽遮罩 / 图片大图预览 / pane 右键菜单)
@@ -130,6 +131,7 @@ mod scroller;
 mod side_chat;
 mod skills_menu;
 mod subagent_sheet;
+mod subagent_view;
 #[cfg(test)]
 mod t3_image_paste_tests;
 pub(crate) mod theme;
@@ -169,6 +171,7 @@ use icons::{
 };
 use interaction::InteractionCardState;
 use scroller::ChatScrollerState;
+use subagent_view::SessionSource;
 use theme::{ChatTokens, ChatTypography};
 use timeline::{
     HistoryLoaderPhase, ProjectOptions, TimelineRow, WorkLogEntry, project_rows_with_options,
@@ -309,6 +312,8 @@ pub struct AgentSessionView {
     id: AgentSessionId,
     store: Entity<AppStore>,
     manager: Arc<AgentSessionManager>,
+    /// 内容从哪来：管理器里的会话，还是一份只读的子代理记录（见 `subagent_view`）。
+    source: SessionSource,
     focus_handle: FocusHandle,
     pub(super) composer_input: Entity<TextareaState>,
     pub(super) attachments: Vec<MessageAttachment>,
@@ -498,9 +503,21 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_source(id, store, manager, SessionSource::Managed, window, cx)
+    }
+
+    fn with_source(
+        id: AgentSessionId,
+        store: Entity<AppStore>,
+        manager: Arc<AgentSessionManager>,
+        source: SessionSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let read_only = source.is_read_only();
         let focus_handle = cx.focus_handle();
         let initial_placeholder = t("agentSession", "composerPlaceholder").to_string();
-        let saved_draft = manager.load_draft(&id);
+        let saved_draft = (!read_only).then(|| manager.load_draft(&id)).flatten();
         let composer_input = cx.new(|cx| {
             let mut st = TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -549,8 +566,8 @@ impl AgentSessionView {
 
         let expanded_turns = HashSet::new();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let initial_revision = manager.session_revision(&id);
-        let initial_state = manager.snapshot(&id);
+        let initial_revision = source.revision(&manager, &id);
+        let initial_state = source.snapshot(&manager, &id);
         let initial_applied_mode = initial_state.as_ref().and_then(|st| {
             matches!(
                 st.status,
@@ -571,7 +588,7 @@ impl AgentSessionView {
                         new_divider: None,
                         verified_file_paths: &empty_verified,
                         fork_source: None,
-                        read_only_window: false,
+                        read_only_window: read_only,
                     },
                 )
             })
@@ -717,6 +734,7 @@ impl AgentSessionView {
             id,
             store,
             manager,
+            source,
             focus_handle,
             composer_input,
             attachments: initial_attachments,
@@ -890,7 +908,7 @@ impl AgentSessionView {
                 new_divider: self.new_divider.as_ref(),
                 verified_file_paths: &self.verified_file_paths,
                 fork_source,
-                read_only_window: windowed.is_some(),
+                read_only_window: windowed.is_some() || self.read_only(),
             },
         )
     }
@@ -1025,7 +1043,7 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rev = self.manager.session_revision(&self.id);
+        let rev = self.revision();
         if rev == self.last_seen_revision {
             return;
         }
@@ -1053,7 +1071,7 @@ impl AgentSessionView {
     /// 切到本页签时刷新行、按离开时的位置画 NEW（见 [`Self::note_reader_returned`]），
     /// 并把焦点交到 Composer。
     pub fn on_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rev = self.manager.session_revision(&self.id);
+        let rev = self.revision();
         if self.dirty_while_hidden || rev != self.last_seen_revision || self.left_at.is_some() {
             self.note_reader_returned(window, cx);
         }
@@ -1167,14 +1185,15 @@ impl AgentSessionView {
     }
 
     pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut App) {
-        self.composer_input
-            .read(cx)
-            .focus_handle(cx)
-            .focus(window, cx);
+        self.composer_focus_handle(cx).focus(window, cx);
     }
 
-    /// 输入框的焦点句柄（SSH 交互按钮点完把焦点还给它，见 `crate::ssh_activity`）。
+    /// 输入框的焦点句柄（SSH 交互按钮点完把焦点还给它，见 `crate::ssh_activity`）；只读页签没有
+    /// 输入框，落在时间线上，翻页与查找的按键照样能用。
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.read_only() {
+            return self.timeline_focus.clone();
+        }
         self.composer_input.read(cx).focus_handle(cx)
     }
 
@@ -1216,10 +1235,6 @@ impl AgentSessionView {
                 .contains_focused(window, cx)
     }
 
-    fn snapshot(&self, _cx: &App) -> Option<AgentThreadState> {
-        self.manager.snapshot(&self.id)
-    }
-
     fn schedule_throttled_refresh(&mut self, cx: &mut Context<Self>) {
         if self.throttle_task.is_some() {
             return;
@@ -1237,7 +1252,7 @@ impl AgentSessionView {
     fn sync_rows_from_manager(&mut self, cx: &mut Context<Self>) -> bool {
         self.throttle_task = None;
         self.dirty_while_hidden = false;
-        let rev = self.manager.session_revision(&self.id);
+        let rev = self.revision();
         let state = self.snapshot(cx);
         let now_ms = chrono::Utc::now().timestamp_millis();
         if let Some(st) = state.as_ref() {
@@ -1383,7 +1398,7 @@ impl AgentSessionView {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let next = self.project_rows_for_state(st, now_ms);
         let new_has_loader = next.first().is_some_and(is_loader);
-        self.last_seen_revision = self.manager.session_revision(&self.id);
+        self.last_seen_revision = self.revision();
         let new_anchor = old_first_content_key
             .as_deref()
             .and_then(|k| next.iter().position(|r| r.row_key() == k));
@@ -2028,7 +2043,7 @@ impl AgentSessionView {
 
     /// 250ms 防抖落盘草稿（§5.6）：编辑排队消息时不覆盖用户原始草稿。
     fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
-        if self.editing_queued.is_some() {
+        if self.editing_queued.is_some() || self.read_only() {
             return;
         }
         // 存完隔一会儿看写线程有没有存进去：没存进去就亮「草稿未保存」图标、每 5s 重存一次，
@@ -3777,6 +3792,9 @@ impl AgentSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only() {
+            return;
+        }
         let cwd = self.snapshot(cx).map(|s| s.cwd).unwrap_or_default();
         let candidates: Vec<IntakeCandidate> = paths
             .iter()
@@ -4168,6 +4186,7 @@ impl AgentSessionView {
             cfg!(target_os = "macos"),
         );
         if (is_paste || is_paste_as_text)
+            && !self.read_only()
             && !self.sub_input_or_overlay_focused(window, cx)
             && !self.has_blocking_interaction(cx)
             && self.try_paste_clipboard_attachment_with(is_paste_as_text, window, cx)
@@ -4199,6 +4218,9 @@ impl AgentSessionView {
                 cx.stop_propagation();
                 return;
             }
+        }
+        if self.read_only() {
+            return;
         }
         let route = root_key_route(
             RootKey {
@@ -5163,8 +5185,8 @@ impl AgentSessionView {
     /// 只能在视图**没在** update 中时调用（它要 `view.read`）；视图自己的监听器里用
     /// [`Self::pane_menu_entries_for`]。
     pub(super) fn pane_menu_entries(view: &Entity<Self>, cx: &App) -> Vec<crate::menu::MenuEntry> {
-        let cli_session_id = view.read(cx).cli_session_id_for_menu(cx);
-        Self::pane_menu_entries_for(view, cli_session_id)
+        let this = view.read(cx);
+        Self::pane_menu_entries_for(view, this.cli_session_id_for_menu(cx), this.read_only())
     }
 
     fn cli_session_id_for_menu(&self, cx: &App) -> Option<String> {
@@ -5178,6 +5200,7 @@ impl AgentSessionView {
     fn pane_menu_entries_for(
         view: &Entity<Self>,
         cli_session_id: Option<String>,
+        read_only: bool,
     ) -> Vec<crate::menu::MenuEntry> {
         use crate::menu::{MenuEntry, MenuItem};
         let mut entries = Vec::new();
@@ -5212,6 +5235,10 @@ impl AgentSessionView {
                     .into(),
             );
         }
+        // 子代理页签随派出它的会话来去，不归用户关
+        if read_only {
+            return entries;
+        }
         entries.push(MenuEntry::Separator);
         let view_close = view.clone();
         entries.push(
@@ -5235,7 +5262,7 @@ impl AgentSessionView {
         cx: &mut Context<Self>,
     ) {
         let cli_session_id = self.cli_session_id_for_menu(cx);
-        let entries = Self::pane_menu_entries_for(&cx.entity(), cli_session_id);
+        let entries = Self::pane_menu_entries_for(&cx.entity(), cli_session_id, self.read_only());
         crate::menu::show_with(position, entries, pane_menu_options(), window, cx);
     }
 
@@ -6197,9 +6224,7 @@ impl AgentSessionView {
 impl Render for AgentSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_pending_media(window, cx);
-        if self.dirty_while_hidden
-            || self.manager.session_revision(&self.id) != self.last_seen_revision
-        {
+        if self.dirty_while_hidden || self.revision() != self.last_seen_revision {
             let _ = self.sync_rows_from_manager(cx);
         }
 
@@ -6412,6 +6437,7 @@ impl Render for AgentSessionView {
         );
         self.prune_stopping(&state);
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let read_only = self.read_only();
         let subagent_sheet_el = if self.subagent_sheet.is_open() {
             let env = timeline::RowEnv {
                 markdown_cache: None,
@@ -6428,6 +6454,7 @@ impl Render for AgentSessionView {
                 landing_key: None,
                 chat_busy,
                 fork_pending,
+                read_only,
                 link_ctx: &link_ctx,
             };
             // 历史窗口里的子代理行也能开 sheet：查找范围带上窗口里的回合
@@ -6443,8 +6470,10 @@ impl Render for AgentSessionView {
         } else {
             None
         };
-        // R4#43：后台任务名册（输入框上方）
-        let roster_dock = self.render_background_roster(&state, now_ms, tokens, typo, cx);
+        // R4#43：后台任务名册（输入框上方）。只读页签里停不了它们，子代理那几行时间线上就有
+        let roster_dock = (!read_only)
+            .then(|| self.render_background_roster(&state, now_ms, tokens, typo, cx))
+            .flatten();
 
         let timeline_content = if is_empty {
             let loading = self.connecting_spinner_visible
@@ -6467,10 +6496,17 @@ impl Render for AgentSessionView {
                 div().size_full().into_any_element()
             } else {
                 let agent = state.driver.label();
+                let (title, subtitle) = match self.subagent_empty_words() {
+                    Some((title, subtitle)) => (title.into(), subtitle.into()),
+                    None => (
+                        tr!("agentSession", "emptyTitle", agent = agent).into(),
+                        tr!("agentSession", "emptySubtitle", agent = agent).into(),
+                    ),
+                };
                 Self::render_chat_placeholder(
                     ChatPlaceholder::Empty,
-                    tr!("agentSession", "emptyTitle", agent = agent).into(),
-                    Some(tr!("agentSession", "emptySubtitle", agent = agent).into()),
+                    title,
+                    Some(subtitle),
                     timeline_h,
                     tokens,
                     typo,
@@ -6516,6 +6552,7 @@ impl Render for AgentSessionView {
                     landing_key: landing_key.as_deref(),
                     chat_busy: rows_busy,
                     fork_pending,
+                    read_only,
                     link_ctx: &link_ctx,
                 };
                 div()
@@ -6694,18 +6731,23 @@ impl Render for AgentSessionView {
             self.steer_chord_held = false;
             self.steer_chord_task = None;
         }
-        // 输入框底部工作目录芯片的分支 / 检出类型：目录变了才后台再探
-        self.sync_workspace_probe(&state.cwd, cx);
-        let composer_el = composer::render_composer(
-            self,
-            &state,
-            enter_to_queue,
-            !card_shown,
-            tokens,
-            typo,
-            window,
-            cx,
-        );
+        let composer_el = match self.render_subagent_footer(&state, tokens, typo, cx) {
+            Some(footer) => footer.into_any_element(),
+            None => {
+                // 输入框底部工作目录芯片的分支 / 检出类型：目录变了才后台再探
+                self.sync_workspace_probe(&state.cwd, cx);
+                composer::render_composer(
+                    self,
+                    &state,
+                    enter_to_queue,
+                    !card_shown,
+                    tokens,
+                    typo,
+                    window,
+                    cx,
+                )
+            }
+        };
         let pasted_preview_overlay = self.render_pasted_preview_overlay(tokens, typo, cx);
         let drop_overlay = self.render_drop_overlay(tokens, typo);
         let find_bar = self.render_find_bar(tokens, typo, self.panel_width_px, cx);
@@ -6837,7 +6879,8 @@ impl Render for AgentSessionView {
             )
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
-                    let inside = event.bounds.contains(&event.event.position);
+                    let inside =
+                        !this.read_only() && event.bounds.contains(&event.event.position);
                     if this.drag_over_active != inside {
                         this.drag_over_active = inside;
                         cx.notify();
@@ -6846,7 +6889,8 @@ impl Render for AgentSessionView {
             ))
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<crate::dnd::DragFilePath>, _window, cx| {
-                    let inside = event.bounds.contains(&event.event.position);
+                    let inside =
+                        !this.read_only() && event.bounds.contains(&event.event.position);
                     if this.drag_over_active != inside {
                         this.drag_over_active = inside;
                         cx.notify();

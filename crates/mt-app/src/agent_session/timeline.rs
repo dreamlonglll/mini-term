@@ -1542,6 +1542,8 @@ pub(super) struct RowEnv<'a> {
     pub chat_busy: bool,
     /// 正在分叉的回合（Fork 钮转圈，其余 Fork 钮暂时不可点）。
     pub fork_pending: Option<u64>,
+    /// 只读页签（子代理的记录）：不给「回复」「回到此处」。
+    pub read_only: bool,
     /// 消息里链接点击的上下文（相对路径基准、toast 归属）。
     pub link_ctx: &'a std::sync::Arc<super::message_rows::MessageLinkCtx>,
 }
@@ -2108,9 +2110,11 @@ pub(super) fn show_message_context_menu(
     let mut entries: Vec<MenuEntry> = Vec::new();
     let raw_text = target.raw_text.as_str();
     let trimmed = raw_text.trim().to_string();
+    // 只读页签没有输入框可放：Add to chat / 回复 / 回到此处都不列
+    let read_only = view.read(cx).read_only();
 
     // 1. Add to chat（优先采纳剪贴板中用户刚复制的非空文本若包含于本消息，否则引用本消息摘录追加 `> `）
-    if !trimmed.is_empty() {
+    if !trimmed.is_empty() && !read_only {
         let clip_excerpt = cx
             .read_from_clipboard()
             .and_then(|it| it.text())
@@ -2170,8 +2174,10 @@ pub(super) fn show_message_context_menu(
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 }),
         ));
+    }
 
-        // 5. 回复（带结构化 ReplyQuote 写入回复条，记下原消息位置供跳回）
+    // 5. 回复（带结构化 ReplyQuote 写入回复条，记下原消息位置供跳回）
+    if !trimmed.is_empty() && !read_only {
         let view_reply = view.clone();
         let reply_text = trimmed.clone();
         let author = target.author;
@@ -2194,7 +2200,7 @@ pub(super) fn show_message_context_menu(
     }
 
     // 6. 回到此处（用户气泡专属，弹出 Rewind to here? 确认框；会话忙时置灰并说明）
-    if let Some((turn_seq, has_checkpoint)) = target.rewind {
+    if let Some((turn_seq, has_checkpoint)) = target.rewind.filter(|_| !read_only) {
         let view_rw = view.clone();
         let mut item = MenuItem::new(t("agentSession", "rewindToHere"))
             .icon(|_, _| menu_icon(ICON_REWIND))

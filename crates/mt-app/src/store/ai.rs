@@ -538,6 +538,10 @@ impl AppStore {
                 self.apply_ai_cwd(change, cx);
                 None
             }
+            AiEvent::Subagents(change) => {
+                self.apply_pane_subagents(change, cx);
+                None
+            }
         }
     }
 
@@ -699,7 +703,7 @@ impl AppStore {
 
     /// 与页面顶部标题栏项目切换胶囊完全同源的「工作中项目」ID 集合：
     /// 进入 AI 会话（待确认/异常/处理中/已完成/AI 空闲，done 判据同 [`DoneScope::All`]）
-    /// 或存在右键「SSH 连接」已连接终端的项目。
+    /// 或存在右键「SSH 连接」已连接终端的项目；另加有子代理正在里面干活的 worktree。
     pub fn working_project_ids(&self) -> HashSet<String> {
         let mut ids: HashSet<String> = self
             .ai_projects(DoneScope::All)
@@ -710,6 +714,8 @@ impl AppStore {
         for (id, _, _, _) in self.ssh_connected_projects() {
             ids.insert(id);
         }
+        // 子代理在里面干活的 worktree:它们不在任何项目的布局里,上面收不到
+        ids.extend(self.subagent_working_projects());
         ids
     }
 

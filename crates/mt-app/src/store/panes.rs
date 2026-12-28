@@ -663,6 +663,10 @@ impl AppStore {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_subagent_pane(pane_id) {
+            self.focus_subagent_pane(pane_id, window, cx);
+            return;
+        }
         self.focused_pane_id = Some(pane_id.to_string());
         if let Some(state) = self.project_states.get_mut(project_id) {
             state.last_focused_pane_id = Some(pane_id.to_string());

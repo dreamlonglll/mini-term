@@ -97,6 +97,11 @@ impl AiPerception {
         }
     }
 
+    /// 用户对这个 pane 键入 = 正等批准的子代理算处理过了(上层清 pane 黄灯时一起调)。
+    pub fn acknowledge_subagents(&self, pane_id: u32) {
+        hook_server::acknowledge_subagents(&self.hooks, &self.emitter, pane_id);
+    }
+
     /// 从 PTY 读出的字节旁路一份进来(命令 echo 回扫 + 输出活跃度)。
     pub fn observe_output(&self, pane_id: u32, bytes: &[u8]) {
         let data = String::from_utf8_lossy(bytes);

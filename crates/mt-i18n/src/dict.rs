@@ -12,9 +12,9 @@ use crate::Namespace;
 /// 命名空间总数（生成器对账用，测试断言防漂移）
 pub const NAMESPACE_COUNT: usize = 41;
 /// 中文条目总数
-pub const ZH_ENTRY_COUNT: usize = 2775;
+pub const ZH_ENTRY_COUNT: usize = 2784;
 /// 英文条目总数
-pub const EN_ENTRY_COUNT: usize = 2775;
+pub const EN_ENTRY_COUNT: usize = 2784;
 
 #[rustfmt::skip]
 static AGENT_SESSION_ZH: &[(&str, &str)] = &[
@@ -500,9 +500,12 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("subagentGroupRanOne", "已运行 1 个子代理"),
     ("subagentGroupStartedMany", "已启动 {count} 个子代理"),
     ("subagentGroupStartedOne", "已启动 1 个子代理"),
+    ("subagentMissingSubtitle", "可能没有保存，或已经被清理；它的结果仍在主会话里"),
+    ("subagentMissingTitle", "没有找到它的记录"),
     ("subagentNoReply", "已结束，没有回复"),
     ("subagentNoSteps", "暂无步骤"),
     ("subagentOpen", "打开 {name}"),
+    ("subagentReadOnly", "只读"),
     ("subagentSheetBackToChat", "回到对话"),
     ("subagentSheetClose", "关闭"),
     ("subagentSheetFailedHeading", "失败"),
@@ -521,8 +524,12 @@ static AGENT_SESSION_ZH: &[(&str, &str)] = &[
     ("subagentStateStoppedCount", "{count} 个已停止"),
     ("subagentStateWorking", "工作中"),
     ("subagentStateWorkingCount", "{count} 个工作中"),
+    ("subagentToMain", "到主会话"),
     ("subagentTokens", "{amount} 个 token"),
     ("subagentUnnamed", "子代理"),
+    ("subagentWaitingSubtitle", "它一开始干活，过程就会实时显示在这里"),
+    ("subagentWaitingTitle", "还没有内容"),
+    ("subagentWaitsInMain", "在等你确认，到主会话里处理"),
     ("taskChangeAdded", "已添加 {task}"),
     ("taskChangeFailed", "失败：{task}"),
     ("taskChangeFinished", "已完成 {task}"),
@@ -1089,9 +1096,12 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("subagentGroupRanOne", "Ran 1 subagent"),
     ("subagentGroupStartedMany", "Kicked off {count} subagents"),
     ("subagentGroupStartedOne", "Kicked off 1 subagent"),
+    ("subagentMissingSubtitle", "It may not have been saved, or was cleaned up. Its result is still in the main session."),
+    ("subagentMissingTitle", "No transcript found"),
     ("subagentNoReply", "Ended without a reply"),
     ("subagentNoSteps", "No steps yet"),
     ("subagentOpen", "Open {name}"),
+    ("subagentReadOnly", "Read-only"),
     ("subagentSheetBackToChat", "Back to chat"),
     ("subagentSheetClose", "Close"),
     ("subagentSheetFailedHeading", "Failed"),
@@ -1110,8 +1120,12 @@ static AGENT_SESSION_EN: &[(&str, &str)] = &[
     ("subagentStateStoppedCount", "{count} stopped"),
     ("subagentStateWorking", "working"),
     ("subagentStateWorkingCount", "{count} working"),
+    ("subagentToMain", "Main session"),
     ("subagentTokens", "{amount} tokens"),
     ("subagentUnnamed", "Subagent"),
+    ("subagentWaitingSubtitle", "Its work shows up here as soon as it starts"),
+    ("subagentWaitingTitle", "Nothing here yet"),
+    ("subagentWaitsInMain", "Waiting for you in the main session"),
     ("taskChangeAdded", "Added {task}"),
     ("taskChangeFailed", "Failed {task}"),
     ("taskChangeFinished", "Completed {task}"),
@@ -5488,6 +5502,8 @@ static TERMINAL_AREA_ZH: &[(&str, &str)] = &[
     ("remoteConnectFailedTitle", "远程连接失败"),
     ("renamePanel", "重命名面板"),
     ("showInOwner", "到「{project}」中查看"),
+    ("subagentTabLabel", "子代理"),
+    ("subagentTabTip", "{name}\n「{project}」里的会话派到本 worktree 的子代理，内容只读\n{path}"),
     ("terminal", "终端"),
 ];
 #[rustfmt::skip]
@@ -5508,6 +5524,8 @@ static TERMINAL_AREA_EN: &[(&str, &str)] = &[
     ("remoteConnectFailedTitle", "Remote Connection Failed"),
     ("renamePanel", "Rename panel"),
     ("showInOwner", "Show in \"{project}\""),
+    ("subagentTabLabel", "Subagent"),
+    ("subagentTabTip", "{name}\nSubagent sent to this worktree by a session in \"{project}\" (read-only)\n{path}"),
     ("terminal", "Terminal"),
 ];
 

@@ -1024,7 +1024,8 @@ impl Workspace {
     ///
     /// 逻辑焦点在 worktree 项目里借来显示的关联页签上时返回 `None`:它不归本项目,回落链会落到
     /// 本项目被它盖住、此刻不在屏上的那页,关闭 / 分屏 / 最大化等快捷键就作用到看不见的终端上了。
-    /// 关联页签本来就只读(见 `store::worktree_link`),这些快捷键对它一律不动。
+    /// 关联页签本来就只读(见 `store::worktree_link`),这些快捷键对它一律不动。逻辑焦点还在别处、
+    /// 回落链自己落到了被盖住的那页(切到一个正摆着子代理页签的 worktree)时同理。
     fn target_pane(&self, cx: &App) -> Option<(String, String)> {
         let store = self.store.read(cx);
         let project_id = store.active_project_id.clone()?;
@@ -1035,7 +1036,9 @@ impl Workspace {
         {
             return None;
         }
-        let pane_id = store.active_pane_id(&project_id)?;
+        let pane_id = store
+            .active_pane_id(&project_id)
+            .filter(|id| !store.is_covered_by_linked(&project_id, id))?;
         Some((project_id, pane_id))
     }
 

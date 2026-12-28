@@ -617,7 +617,7 @@ fn render_agent_controls(
                 view.update(cx, |this, cx| this.mark_message_copied(copy_id.clone(), cx));
             })
         })
-        .child({
+        .children((!env.read_only).then(|| {
             let view = view.clone();
             control_btn(
                 format!("asst-reply-{message_id}-{ix}"),
@@ -637,7 +637,7 @@ fn render_agent_controls(
                     );
                 });
             })
-        })
+        }))
         .children(fork_seq.map(|seq| {
             render_fork_action(
                 format!("asst-fork-{message_id}-{ix}"),
@@ -854,7 +854,7 @@ pub(super) fn render_user_bubble(
     let is_copied = env.copied_msg_id == Some(copy_id.as_str());
     let group = SharedString::from(format!("user-row-{id}"));
     // 发送中 / 运行中不给「回到此处」（orca：sending 时隐藏，忙时禁用）
-    let show_rewind = !env.chat_busy && send_failed.is_none();
+    let show_rewind = !env.chat_busy && !env.read_only && send_failed.is_none();
 
     let quote_chip = reply_to.and_then(|q| {
         let first = reply_quote_first_line(&q.excerpt)?.to_string();
@@ -1050,7 +1050,7 @@ pub(super) fn render_user_bubble(
                             .update(cx, |this, cx| this.mark_message_copied(copy_id.clone(), cx));
                     }),
                 )
-                .child(
+                .children((!env.read_only).then(|| {
                     control_btn(
                         format!("user-reply-{id}-{ix}"),
                         ICON_REPLY,
@@ -1068,8 +1068,8 @@ pub(super) fn render_user_bubble(
                                 cx,
                             );
                         });
-                    }),
-                )
+                    })
+                }))
             })
             .children(message_timestamp(
                 format!("user-time-{id}-{ix}"),

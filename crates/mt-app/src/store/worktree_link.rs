@@ -16,6 +16,9 @@
 //! `SavedPane`、恢复时给它新起一条 PTY……),副本会让它们重复计数、误杀、多起进程。关联只存
 //! 「pane 此刻在哪个目录」,W 那边的显示是渲染时合成的,一个字都不落盘。
 //!
+//! 主会话派出去的子代理各在自己的 worktree 里干活时,页签也拼在同一处、灯也并进同一行,只是正文
+//! 不是借来的视图,见 `subagents` 模块。
+//!
 //! 目录从哪来:GUI pane 取会话状态里的 `cwd`(随会话落盘);终端 pane 取 hook 上报的 AI 会话
 //! 当前目录([`mt_ai::PaneCwd`],纯运行时 —— 重启续接时 PTY 本就在会话所在的桶目录里起,
 //! SessionStart 会再报一次)。目录 → 项目的映射是纯函数
@@ -61,10 +64,15 @@ fn host_leaf(layout: &SplitNode) -> Option<&SplitNode> {
     layout.leaves().into_iter().next()
 }
 
-/// 关联进某个 worktree 项目的一个 pane(克隆;身份 / 视图仍在属主那边)。
+/// 显示在某个 worktree 项目里、却不归它的一个页签。两种来源:
+///
+/// - 关联:别的项目(属主)的 pane,克隆;身份 / 视图仍在属主那边;
+/// - 子代理:属主那边的会话派到这个 worktree 里干活的,页签是合成的(见 `subagents` 模块)。
 #[derive(Clone, Debug)]
 pub struct LinkedPane {
     pub owner_project_id: String,
+    /// 属主布局里对应的那个 pane(`↗` 跳过去):关联页签就是它自己,子代理页签是派出它的终端。
+    pub owner_pane_id: String,
     pub pane: PaneState,
 }
 
@@ -101,13 +109,15 @@ impl AppStore {
         (link.unwrap_or_else(|| owner.to_string()), watching)
     }
 
-    /// 关联进 `project_id` 的全部 pane(属主按项目表顺序、pane 按面板 × 树内顺序)。
+    /// 显示在 `project_id` 里、不归它的全部页签:先是在里面干活的子代理(按开跑先后),再是关联进来
+    /// 的 pane(属主按项目表顺序、pane 按面板 × 树内顺序)。子代理排前面:主会话进进出出时它们的
+    /// 位置不动。
     pub fn linked_panes(&self, project_id: &str) -> Vec<LinkedPane> {
+        let mut out = self.subagent_panes_in(project_id);
         // 绝大多数时候一个关联都没有:先看有没有「可能关联出去」的 pane,免得每帧逐 pane 算映射
         if self.ai_cwds.is_empty() && self.agent_summaries.is_empty() {
-            return Vec::new();
+            return out;
         }
-        let mut out = Vec::new();
         for owner in &self.config.projects {
             if owner.id == project_id {
                 continue;
@@ -119,6 +129,7 @@ impl AppStore {
                 if self.pane_link_target(&owner.id, pane).as_deref() == Some(project_id) {
                     out.push(LinkedPane {
                         owner_project_id: owner.id.clone(),
+                        owner_pane_id: pane.id.clone(),
                         pane: pane.clone(),
                     });
                 }
@@ -224,6 +235,13 @@ impl AppStore {
 
     /// 点了某个关联页签:把它摆到前面(只有关联页签时是那一组的活动页,有宿主组时是宿主组的)。
     pub fn set_linked_front(&mut self, project_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        if self.put_linked_front(project_id, pane_id) {
+            cx.changed(StoreEvent::LayoutChanged);
+        }
+    }
+
+    /// [`Self::set_linked_front`] 去掉通知的那一半(子代理开跑时由调用方统一发事件)。返回变了没有。
+    pub(super) fn put_linked_front(&mut self, project_id: &str, pane_id: &str) -> bool {
         let own_active = self
             .project_states
             .get(project_id)
@@ -242,10 +260,50 @@ impl AppStore {
             .get(project_id)
             .is_some_and(|f| f.pane_id == front.pane_id && f.own_active == front.own_active)
         {
-            return;
+            return false;
         }
         self.linked_front.insert(project_id.to_string(), front);
-        cx.changed(StoreEvent::LayoutChanged);
+        true
+    }
+
+    /// 项目的宿主组此刻显示哪一页(没有布局也没有关联页签 = `None`)。
+    pub(super) fn host_front_pane_id(&self, project_id: &str) -> Option<String> {
+        let layout = self.display_layout(project_id)?;
+        match host_leaf(&layout)? {
+            SplitNode::Leaf { active_pane_id, .. } => Some(active_pane_id.clone()),
+            SplitNode::Split { .. } => None,
+        }
+    }
+
+    /// 本项目的这个 pane 是不是正被宿主组里的关联 / 子代理页签盖住、不在屏上。按 pane 的快捷键
+    /// (关闭 / 分屏 / 最大化……)不许落到它头上。
+    pub fn is_covered_by_linked(&self, project_id: &str, pane_id: &str) -> bool {
+        self.host_shows_linked(project_id)
+            && self
+                .project_states
+                .get(project_id)
+                .and_then(|s| s.active_layout())
+                .and_then(host_leaf)
+                .is_some_and(|leaf| leaf.pane(pane_id).is_some())
+    }
+
+    /// 活动项目里此刻该拿键盘的那个**看得见的** pane,连同它的属主项目。通常就是
+    /// [`Self::active_pane_id`];那一页正被关联 / 子代理页签盖住、或本项目自己一个 pane 都没有时,
+    /// 换成屏上摆着的那个页签 —— 不然键盘进了看不见的终端,打的字全落在那里。
+    pub fn active_visible_pane(&self) -> Option<(String, PaneState)> {
+        let active = self.active_project_id.as_deref()?;
+        let own = self
+            .active_pane_id(active)
+            .filter(|id| !self.is_covered_by_linked(active, id));
+        if let Some(own) = own {
+            let pane = self.project_states.get(active)?.pane(&own)?.clone();
+            return Some((active.to_string(), pane));
+        }
+        let shown = self.active_linked_shown_pane()?;
+        self.linked_panes(active)
+            .into_iter()
+            .find(|l| l.pane.id == shown.id)
+            .map(|l| (l.owner_project_id, l.pane))
     }
 
     /// 用户切到了 W 自己的某个页签:它若在宿主组里,关联页签就不再摆在前面。
@@ -337,6 +395,12 @@ impl AppStore {
         let Some(active) = self.active_project_id.as_deref() else {
             return false;
         };
+        if self.is_subagent_pane(pane_id) {
+            return self
+                .subagent_panes_in(active)
+                .iter()
+                .any(|l| l.pane.id == pane_id);
+        }
         let Some(owner) = self.owner_of_pane(pane_id) else {
             return false;
         };
@@ -373,9 +437,10 @@ impl AppStore {
         }
     }
 
-    /// PTY 收场(退出 / 关 pane / 重连换 PTY):它的「当前目录」随之作废。
+    /// PTY 收场(退出 / 关 pane / 重连换 PTY):它的「当前目录」与派出去的子代理随之作废。
     pub(super) fn forget_ai_cwd(&mut self, pty_id: u32) {
         self.ai_cwds.remove(&pty_id);
+        self.forget_subagents(pty_id);
     }
 }
 

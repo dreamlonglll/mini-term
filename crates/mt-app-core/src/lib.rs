@@ -31,6 +31,7 @@ pub mod ssh_activity;
 pub mod ssh_conn;
 pub mod ssh_takeover;
 pub mod startup_trace;
+pub mod subagent_tabs;
 pub mod tree;
 pub mod workbench;
 pub mod worktree_sessions;

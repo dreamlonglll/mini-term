@@ -48,6 +48,8 @@
 //!   子代理事件(`lastUserInput` 为空)整条丢弃;退出不发任何 hook,由 monitor 的
 //!   退出兜底(`monitor::exit_settle_due`,同样落盘)收成 idle。见 [`hook_registry`] 的
 //!   agy 段与 `hook_server` 的 `route_agy_event`。
+//! - **子代理的名册只认 Claude,而且不能只信 hook**([`subagents`]):被打断 / 停掉的子代理一个 hook
+//!   都不发,轮询线程要看它自己的记录末尾才知道已经停了。
 //! - **hook 接收端原样保留**:端口(23456 起,冲突递增 5 次)、路由(`POST /hook`)、
 //!   payload 形状一个字都没改 —— 各家已注册在用户机器上的 hook 命令还得打得进来。
 //! - **各家 CLI 的知识(识别口径、续接/fork 命令、会话怎么分桶、有无记录……)只住在
@@ -77,6 +79,7 @@ pub mod scan_scope;
 pub mod sessions;
 pub mod skills;
 pub mod ssh_registry;
+pub mod subagents;
 pub mod submit;
 pub mod tracker;
 mod util;
@@ -90,4 +93,5 @@ pub use monitor::{PaneCwd, SessionIdentity, StatusChange, StatusEmitter, StatusS
 pub use perception::AiPerception;
 pub use scan_scope::ScanScope;
 pub use sessions::{AiSession, AiSessionMessage, LineageEdge, agent_has_session_log};
+pub use subagents::{PaneSubagents, SubagentInfo, SubagentPhase};
 pub use tracker::{SessionTracker, UserSubmit};
