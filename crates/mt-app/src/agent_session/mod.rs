@@ -6879,8 +6879,7 @@ impl Render for AgentSessionView {
             )
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _window, cx| {
-                    let inside =
-                        !this.read_only() && event.bounds.contains(&event.event.position);
+                    let inside = !this.read_only() && event.bounds.contains(&event.event.position);
                     if this.drag_over_active != inside {
                         this.drag_over_active = inside;
                         cx.notify();
@@ -6889,8 +6888,7 @@ impl Render for AgentSessionView {
             ))
             .on_drag_move(cx.listener(
                 |this, event: &gpui::DragMoveEvent<crate::dnd::DragFilePath>, _window, cx| {
-                    let inside =
-                        !this.read_only() && event.bounds.contains(&event.event.position);
+                    let inside = !this.read_only() && event.bounds.contains(&event.event.position);
                     if this.drag_over_active != inside {
                         this.drag_over_active = inside;
                         cx.notify();

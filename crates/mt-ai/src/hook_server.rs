@@ -1901,9 +1901,10 @@ fn handle_hook_payload(
         let was_last = hook_state.end_session(pty_id, payload.session_id.as_deref());
         // 会话没了，它派出去的子代理名册一起撤（`/clear` 之后旧会话的事件都被墓碑挡掉，留着
         // 就再也等不到它们的收尾）
-        let mut subagents_dropped = payload.session_id.as_deref().is_some_and(|sid| {
-            hook_state.tables.lock().subagents.drop_session(pty_id, sid)
-        });
+        let mut subagents_dropped = payload
+            .session_id
+            .as_deref()
+            .is_some_and(|sid| hook_state.tables.lock().subagents.drop_session(pty_id, sid));
         if payload.reason.as_deref() == Some("clear") {
             // /clear 换会话不是退出：紧随其后的 SessionStart 会带新
             // session id 刷新状态，这里只靠墓碑挡住旧会话的迟到事件
@@ -4132,15 +4133,15 @@ mod tests {
         acknowledge_subagents(&bench.state, &bench.emitter, CwdBench::PTY);
         acknowledge_subagents(&bench.state, &bench.emitter, CwdBench::PTY);
         bench.send_sub("SubagentStop", "b2", &wt_b);
-        let b2: Vec<_> = bench
-            .take_rosters()
-            .into_iter()
-            .map(|r| r[1].1)
-            .collect();
+        let b2: Vec<_> = bench.take_rosters().into_iter().map(|r| r[1].1).collect();
         assert_eq!(b2, [NeedsYou, Running, Done]);
 
         // `/clear`:旧会话派出去的撤掉;迟到的事件被墓碑挡住,不会再冒出来
-        bench.send("SessionEnd", &root, serde_json::json!({ "reason": "clear" }));
+        bench.send(
+            "SessionEnd",
+            &root,
+            serde_json::json!({ "reason": "clear" }),
+        );
         assert_eq!(bench.take_rosters(), [vec![]]);
         bench.send_sub("PreToolUse", "a1", &wt_a);
         assert!(bench.take_rosters().is_empty());

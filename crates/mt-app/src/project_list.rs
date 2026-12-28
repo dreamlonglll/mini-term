@@ -2753,9 +2753,7 @@ impl ProjectList {
                 ProjectFilterMode::Remote => crate::ssh_conn::is_remote_project(p),
                 ProjectFilterMode::AiActive => {
                     let light = store.project_light_with_links(pid);
-                    let needs = store
-                        .project_state(pid)
-                        .is_some_and(|s| s.needs_attention);
+                    let needs = store.project_state(pid).is_some_and(|s| s.needs_attention);
                     is_ai_active_project(light, needs, active_id == Some(pid))
                 }
             }
@@ -4748,9 +4746,7 @@ impl ProjectList {
                 summary.contains_active = true;
             }
             // 与行上那颗灯同一口径:关联进来的 pane、在里面干活的子代理都算
-            summary.light = summary
-                .light
-                .max(store.project_light_with_links(desc_id));
+            summary.light = summary.light.max(store.project_light_with_links(desc_id));
             if let Some(st) = store.project_state(desc_id) {
                 if shows_done_tag(st.needs_attention, is_desc_active) {
                     summary.has_done = true;

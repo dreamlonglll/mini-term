@@ -16,9 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::channel::mpsc::{self, UnboundedSender};
-use mt_ai::{
-    AiPerception, PaneCwd, PaneSubagents, SessionIdentity, StatusChange, StatusSink,
-};
+use mt_ai::{AiPerception, PaneCwd, PaneSubagents, SessionIdentity, StatusChange, StatusSink};
 use parking_lot::Mutex;
 
 /// 后台线程送上来的 AI 事件。
