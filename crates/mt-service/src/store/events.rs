@@ -26,8 +26,9 @@ pub enum StoreEvent {
     PaneSshStatusChanged,
     /// 某 pane 的 AI 会话身份写入了（hook 上报 / 续接 / 跳转；手动写入时连带清续接标记）。
     PaneSessionChanged,
-    /// 某个会话派出去的子代理变了：开跑 / 等批准 / 结束 / 名字补上。只影响 worktree 行的灯与合成
-    /// 页签，不动任何 pane 自己的状态，所以托盘、顶栏、移动端都不必跟。
+    /// 某个会话派出去的子代理变了：开跑 / 等批准 / 结束 / 名字补上。只影响 worktree 行的灯、顶栏
+    /// 胶囊那颗点（当前项目就是那个 worktree 时）与合成页签，不动任何 pane 自己的状态，所以托盘、
+    /// 移动端都不必跟。
     SubagentsChanged,
     /// 某 pane 的 OSC 窗口标题变了 —— **热路径**、**静默事件**（见 [`Self::is_silent`]）。
     PaneTitleChanged,
@@ -245,6 +246,9 @@ impl StoreEvent {
                 | Self::PaneStatusChanged
                 | Self::AgentSessionsChanged
                 | Self::PaneSshStatusChanged
+                // 这两个决定当前项目里有没有关联 / 子代理的页签，胶囊那颗点要并上它们
+                | Self::PaneSessionChanged
+                | Self::SubagentsChanged
                 | Self::DoneChanged
                 | Self::WindowFocusChanged
                 | Self::Config(ConfigSection::Appearance | ConfigSection::Locale)
@@ -600,9 +604,9 @@ mod tests {
         assert!(e.touches_terminal_area());
         assert!(e.touches_project_list());
         assert!(e.touches_project_switcher());
+        assert!(e.touches_title_bar());
         assert!(!e.touches_tray());
         assert!(!e.touches_relay_sync());
-        assert!(!e.touches_title_bar());
         assert!(!e.touches_workspace());
         assert!(!e.touches_session_panel());
         assert!(!e.touches_file_tree());

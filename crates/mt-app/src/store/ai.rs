@@ -19,7 +19,7 @@ use crate::tree::{AiSessionRef, PaneStatus, StatusLight};
 
 use super::events::StoreChanged;
 use super::pure::{
-    AiProjects, DoneScope, PendingFork, TitleBarLight, collect_ai_projects,
+    AiProjectKind, AiProjects, DoneScope, PendingFork, TitleBarLight, collect_ai_projects,
     compute_title_bar_light, find_pane_of_pty, push_lineage_edge, resolve_fork_edge,
 };
 use super::{AlertOrigin, AlertSource, AppStore, PendingAlert, ProjectState, StoreEvent};
@@ -681,6 +681,26 @@ impl AppStore {
         let order = self.done.order();
         let light = compute_title_bar_light(panes.iter().copied(), |id| order.contains_key(id));
         (light, self.ai_projects_of(&panes, DoneScope::All))
+    }
+
+    /// 显示在 `project_id` 里、却不归它的页签(关联 / 子代理,见 `worktree_link`)合起来是哪一档。
+    ///
+    /// [`Self::title_bar_snapshot`] 把关联的 pane 算在属主头上,子代理的页签不算进任何项目 ——
+    /// 逐项列「哪些项目在忙」时就该这样。但标题栏胶囊给**当前项目**的那颗点要另外并上这一份,
+    /// 不然那一行在转圈、胶囊却是灰的。
+    pub fn linked_ai_kind(&self, project_id: &str) -> Option<AiProjectKind> {
+        let linked = self.linked_panes(project_id);
+        let panes: Vec<PaneRef> = linked
+            .iter()
+            .map(|l| PaneRef {
+                project_id,
+                pane_id: l.pane.id.as_str(),
+                status: l.pane.display_status(),
+                attention: l.pane.attention,
+            })
+            .collect();
+        let shown = self.ai_projects_of(&panes, DoneScope::All);
+        shown.entries.first().map(|e| e.kind)
     }
 
     /// 存在右键「SSH 连接」已连接终端的项目列表 `(project_id, project_name, pane_id, conn_name)`，

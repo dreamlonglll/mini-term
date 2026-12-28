@@ -25,7 +25,7 @@ pub(super) struct LinkedChip<'a> {
     pub owner_id: String,
     pub badge: &'static str,
     pub primary: String,
-    /// 副段:关联页签是属主项目名,子代理是它的角色。
+    /// 副段:关联页签是属主项目名。子代理没有:页签就那么宽,留给它的名字(角色在页面底部那行)。
     pub secondary: Option<String>,
     pub tip: String,
     pub is_active: bool,
@@ -57,7 +57,7 @@ impl<'a> LinkedChip<'a> {
             // 名字常常比页签长,提示里给全
             Some(info) => (
                 t("terminalArea", "subagentTabLabel"),
-                info.agent_type.clone().filter(|role| *role != primary),
+                None,
                 tr!(
                     "terminalArea",
                     "subagentTabTip",

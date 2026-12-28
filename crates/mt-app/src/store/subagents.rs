@@ -457,6 +457,12 @@ mod tests {
             assert_eq!(s.project_light_with_links("b"), StatusLight::Attention);
             assert_eq!(s.project_light_with_links("c"), StatusLight::Idle);
             assert_eq!(s.project_light_with_links("p"), StatusLight::Idle);
+            // 标题栏胶囊给当前项目的那颗点同一口径
+            use crate::store::AiProjectKind;
+            assert_eq!(s.linked_ai_kind("a"), Some(AiProjectKind::Working));
+            assert_eq!(s.linked_ai_kind("b"), Some(AiProjectKind::Attention));
+            assert_eq!(s.linked_ai_kind("c"), None);
+            assert_eq!(s.linked_ai_kind("p"), None);
             let mut working = s.subagent_working_projects();
             working.sort();
             assert_eq!(working, ["a", "b"]);

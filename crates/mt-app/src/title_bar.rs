@@ -350,6 +350,21 @@ pub fn merge_switcher_entries(
     out
 }
 
+/// 胶囊给当前项目的状态档位(AI 优先,其次右键 SSH 已连接);`None` = 都没有。
+///
+/// `linked` 是显示在它里面、却不归它的页签(关联 / 子代理)那一档:清单里要么算在属主头上、要么
+/// 根本没有,这里取两边更要紧的那个,与项目行的灯一致。
+fn active_switcher_kind(
+    entries: &[SwitcherEntry],
+    active: Option<&str>,
+    linked: Option<AiProjectKind>,
+) -> Option<SwitcherKind> {
+    let own = active
+        .and_then(|id| entries.iter().find(|e| e.id == id))
+        .map(|e| e.kind);
+    own.into_iter().chain(linked.map(SwitcherKind::Ai)).min()
+}
+
 /// 标题栏左段（交通灯 + 品牌 + 项目胶囊保底宽 + 尾部最小留白）的最小安全宽度。
 fn left_zone_min_width(is_mac: bool, brand_width: Option<f32>, has_active_project: bool) -> f32 {
     let mac_w = if is_mac { MAC_TRAFFIC_LIGHT_WIDTH } else { 0.0 };
@@ -1101,7 +1116,7 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (entries, active_project, active_project_id) = {
+        let (entries, active_project, active_project_id, linked_kind) = {
             let store = self.store.read(cx);
             // 胶囊下拉要的是**一次全 pane 遍历**(`title_bar_snapshot`)。拆成两个
             // getter 会各扫一遍 `pane_refs(None)`,而标题栏挂了
@@ -1119,13 +1134,13 @@ impl Render for TitleBar {
                 merge_switcher_entries(projects.entries, ssh_projects),
                 store.active_project().map(|p| p.name.clone()),
                 store.active_project_id.clone(),
+                store
+                    .active_project_id
+                    .as_deref()
+                    .and_then(|id| store.linked_ai_kind(id)),
             )
         };
-        // 当前项目的状态档位(AI 优先,其次右键 SSH 已连接);`None` = 两者均无
-        let active_kind = active_project_id
-            .as_deref()
-            .and_then(|id| entries.iter().find(|e| e.id == id))
-            .map(|e| e.kind);
+        let active_kind = active_switcher_kind(&entries, active_project_id.as_deref(), linked_kind);
 
         let maximized = window.is_maximized();
         let (max_shapes, max_tip) = max_button_face(maximized);
@@ -1455,6 +1470,34 @@ mod tests {
             switcher_status_key(SwitcherKind::SshConnected),
             "titleBar.sshConnected"
         );
+    }
+
+    #[test]
+    fn 胶囊的点并上关联与子代理的页签() {
+        use AiProjectKind::*;
+        let entry = |id: &str, kind| SwitcherEntry {
+            id: id.into(),
+            name: id.into(),
+            kind,
+            ssh_target: None,
+        };
+        let entries = [
+            entry("busy", SwitcherKind::Ai(Working)),
+            entry("ssh", SwitcherKind::SshConnected),
+        ];
+        let kind = |id, linked| active_switcher_kind(&entries, Some(id), linked);
+        // worktree 自己没开过终端:只有子代理 / 关联的页签时跟着它们亮
+        assert_eq!(kind("wt", None), None);
+        assert_eq!(kind("wt", Some(Working)), Some(SwitcherKind::Ai(Working)));
+        // 两边都有:取更要紧的那个
+        assert_eq!(kind("busy", Some(Idle)), Some(SwitcherKind::Ai(Working)));
+        assert_eq!(
+            kind("busy", Some(Attention)),
+            Some(SwitcherKind::Ai(Attention))
+        );
+        assert_eq!(kind("ssh", None), Some(SwitcherKind::SshConnected));
+        assert_eq!(kind("ssh", Some(Idle)), Some(SwitcherKind::Ai(Idle)));
+        assert_eq!(active_switcher_kind(&entries, None, None), None);
     }
 
     #[test]
