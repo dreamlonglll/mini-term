@@ -909,8 +909,9 @@ impl UsagePanel {
         self.query(cx);
     }
 
-    /// 弹日期选择浮层。可选范围与查询窗口的钳位同源:下界 [`custom_floor`](近一年),
-    /// 上界今天 —— 免得日历能选出一个查询侧当场就要钳回去的日子。
+    /// 弹日期选择浮层。可选范围与查询窗口的钳位同源:[`custom_floor`](过去一年)到
+    /// [`custom_ceiling`](未来一年)—— 免得日历能选出一个查询侧当场就要钳回去的日子。
+    /// 今天以后的日子要能选:截止常常是还没到的额度重置 / 账期结束时刻。
     fn open_calendar(
         &mut self,
         is_from: bool,
@@ -934,7 +935,7 @@ impl UsagePanel {
         self._calendar_sub = None;
         let picker = cx.new(|cx| {
             crate::date_picker::DatePicker::new(anchor, current, today, window, cx)
-                .range(Some(custom_floor(today)), Some(today))
+                .range(Some(custom_floor(today)), Some(custom_ceiling(today)))
         });
         self._calendar_sub = Some(cx.subscribe_in(
             &picker,

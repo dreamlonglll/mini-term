@@ -183,6 +183,13 @@ pub(super) fn custom_floor(today: chrono::NaiveDate) -> chrono::NaiveDate {
     today - chrono::Duration::days(364)
 }
 
+/// custom 截止的最晚允许日(未来一年,与 [`custom_floor`] 对称)。今天以后的日子照样能选:按账期 /
+/// 周额度看用量时,截止往往落在将来(「到 01-03 20:59:59 重置」)。仍要封个顶 —— 日粒度的趋势图按
+/// 所选窗口逐日补桶([`fill_buckets`]),手敲错年份(`2206-…`)不该补出几万根柱子。
+pub(super) fn custom_ceiling(today: chrono::NaiveDate) -> chrono::NaiveDate {
+    today + chrono::Duration::days(364)
+}
+
 /// 本地时刻 → epoch ms。DST 拨快那一小时里的时刻不存在,顺延一小时再取;
 /// 仍取不到才用 `fallback`。
 fn local_ms(dt: chrono::NaiveDateTime, fallback: i64) -> i64 {
@@ -241,7 +248,7 @@ pub fn range_since_ms(
 }
 
 /// custom range 的窗口上界(**含截止那一整秒** —— 只给日期时即含截止日全天);
-/// 其余 range 开区间到现在。
+/// 其余 range 开区间到现在。晚于未来一年的截止钳到 [`custom_ceiling`] 当天末。
 ///
 /// 上界落到 since 之前时(键盘可造出的 `from > to`,或两端都早于一年下限、
 /// since 被钳上去而 until 没动)→ 退成 **since 当天到 23:59:59** 的窗口,
@@ -257,8 +264,9 @@ pub fn range_until_ms(
         return None;
     }
     let to = parse_local_datetime(custom_to, Edge::To)?;
+    let ceiling = custom_ceiling(now.date_naive()).and_time(Edge::To.default_time());
     let since = range_since_ms(UsageRange::Custom, custom_from, now);
-    let until = local_ms(to, now.timestamp_millis()) + 999;
+    let until = local_ms(to.min(ceiling), now.timestamp_millis()) + 999;
     if until >= since {
         return Some(until);
     }
@@ -1117,6 +1125,65 @@ mod tests {
         assert!(until > since, "钳位后不许倒置");
         let until_dt = chrono::Local.timestamp_millis_opt(until).unwrap();
         assert_eq!(until_dt.date_naive(), floor);
+    }
+
+    /// 截止可以落在今天以后(按周额度 / 账期看用量):查询上界、图表窗口都照所选的来,
+    /// 日粒度的轴一直画到截止那天。
+    #[test]
+    fn custom_截止可以选今天以后() {
+        let now = at(2026, 8, 18);
+        let (from, to) = ("2026-08-16 21:00:00", "2026-08-23 20:59:59");
+        let until = range_until_ms(UsageRange::Custom, from, to, now).unwrap();
+        assert_eq!(until, local(2026, 8, 23, 20, 59, 59) + 999);
+        assert_eq!(
+            custom_chart_window(from, to, now).1.date(),
+            day(2026, 8, 23)
+        );
+        let daily = vec![DailyStat {
+            date: "2026-08-17".into(),
+            calls: 1,
+            ..Default::default()
+        }];
+        let filled = fill_buckets(&daily, UsageRange::Custom, from, to, now);
+        assert_eq!(filled.len(), 8, "08-16 ~ 08-23");
+        assert_eq!(filled.last().unwrap().date, "2026-08-23");
+        assert_eq!(filled.last().unwrap().calls, 0, "还没到的日子是空桶");
+    }
+
+    /// **未来一年上限**:日历能选的最晚一天查询原样照收;手敲得更晚(年份敲错)钳回上限当天末,
+    /// 不补出几万根柱子。
+    #[test]
+    fn custom_截止钳到未来一年内() {
+        let now = at(2026, 8, 18);
+        let ceiling = custom_ceiling(now.date_naive());
+        assert_eq!(ceiling, day(2027, 8, 17));
+        let last_second =
+            |d: chrono::NaiveDate| local_ms(d.and_time(Edge::To.default_time()), 0) + 999;
+        for to in ["2027-08-17", "2027-08-18", "2206-08-18", "9999-12-31"] {
+            assert_eq!(
+                range_until_ms(UsageRange::Custom, "2026-08-01", to, now),
+                Some(last_second(ceiling)),
+                "{to}"
+            );
+        }
+        let daily = vec![DailyStat {
+            date: "2026-08-17".into(),
+            calls: 1,
+            ..Default::default()
+        }];
+        let widest = fill_buckets(&daily, UsageRange::Custom, "2020-01-01", "9999-12-31", now);
+        assert_eq!(widest.len(), 364 * 2 + 1, "最宽 = 过去一年到未来一年");
+
+        // 起止都敲到上限之外:退成起点当天的单日窗口,不倒置
+        let since = range_since_ms(UsageRange::Custom, "9998-01-01", now);
+        let until = range_until_ms(UsageRange::Custom, "9998-01-01", "9999-12-31", now).unwrap();
+        assert!(until > since);
+        assert!(bucket_hourly(
+            UsageRange::Custom,
+            "9998-01-01",
+            "9999-12-31",
+            now
+        ));
     }
 
     /// 倒置区间(键盘可造出的 from > to)把上界抬到起始日 = 单日查询,
