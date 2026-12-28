@@ -594,18 +594,41 @@ mod tests {
         assert!(parsed.iter().all(|item| item.language.name != "rust"));
     }
 
-    /// 真走一遍动态库加载:dev-dependency 的 `mt-syntax-pack` 编 rlib 时 cdylib 一并产出在
-    /// `target/<profile>/deps/`,与本单测 exe 同目录。加载 → 解析表 → 用宿主的 tree-sitter
-    /// 运行时解析一段 Ruby(带外部扫描器,验跨模块调用)。不改注册表单例。
+    /// dev-dependency 的 `mt-syntax-pack` 编 rlib 时一并产出的那个动态库。在哪看 cargo 的布局:
+    ///
+    /// - 旧布局:都在 `target/<profile>/deps/`,与本单测 exe 同目录;
+    /// - 新布局(1.100 起):每个编译单元一个目录,本单测在 `build/mt-app/<哈希>/out/`,库在
+    ///   `build/mt-syntax-pack/<哈希>/out/`。以前编的目录不会清掉,取最新的那份 —— 源码一变
+    ///   cargo 就重编,最新的就是当前源码的。
+    ///
+    /// 找不到就让测试失败:换布局那次它曾经只打一行「跳过」照样算通过,谁也没发现。
+    fn built_library() -> std::path::PathBuf {
+        let name = abi::library_file_name();
+        let exe = std::env::current_exe().expect("current_exe");
+        let sibling = exe.with_file_name(name);
+        if sibling.is_file() {
+            return sibling;
+        }
+        let units = exe
+            .ancestors()
+            .find(|dir| dir.file_name().is_some_and(|dir| dir == "build"))
+            .unwrap_or_else(|| panic!("{} 旁边没有 {name},也不是新布局", exe.display()))
+            .join("mt-syntax-pack");
+        std::fs::read_dir(&units)
+            .unwrap_or_else(|error| panic!("读 {}: {error}", units.display()))
+            .flatten()
+            .map(|unit| unit.path().join("out").join(name))
+            .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+            .max()
+            .map(|(_, path)| path)
+            .unwrap_or_else(|| panic!("{} 下没有 {name}", units.display()))
+    }
+
+    /// 真走一遍动态库加载:加载 → 解析表 → 用宿主的 tree-sitter 运行时解析一段 Ruby(带外部
+    /// 扫描器,验跨模块调用)。不改注册表单例。
     #[test]
     fn 真实动态库加载解析() {
-        let exe = std::env::current_exe().expect("current_exe");
-        let path = exe.with_file_name(abi::library_file_name());
-        if !path.exists() {
-            eprintln!("跳过:{} 不在(cdylib 没随 rlib 产出?)", path.display());
-            return;
-        }
-        let parsed = load_library(&path).expect("加载语法包动态库");
+        let parsed = load_library(&built_library()).expect("加载语法包动态库");
         assert_eq!(parsed.len(), abi::LANGUAGES.len());
         let ruby = parsed
             .iter()
