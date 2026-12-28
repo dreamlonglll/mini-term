@@ -48,7 +48,8 @@ pub struct SessionIdentity {
     pub agent: Option<String>,
     pub session_id: String,
     /// 会话启动目录:claude --resume 只认该目录的会话桶,随身份一起持久化,
-    /// 重启续接时 PTY 直接以它为 cwd。None = hook 给的 cwd 已不存在。
+    /// 重启续接时 PTY 直接以它为 cwd。None = hook 给的 cwd 已不存在,
+    /// 或头一条事件就来自子代理(带的是子代理的目录,不是会话自己的)。
     pub cwd: Option<String>,
 }
 

@@ -68,8 +68,16 @@ pub struct HookPayload {
     pub agent: Option<String>,
     /// 会话 ID
     pub session_id: Option<String>,
-    /// 工作目录
+    /// 工作目录。**子代理里触发的事件带的是子代理的目录**，要会话自己的用
+    /// [`Self::session_cwd`]
     pub cwd: Option<String>,
+    /// 事件在子代理里触发时的子代理 id（Claude Code / Codex；`session_id` 仍是主会话的）。
+    /// 主会话的事件不带 —— `claude --agent x` 的主会话也只带 `agent_type`，别拿那个判
+    pub agent_id: Option<String>,
+    /// grok 的同类标记：子代理里触发的事件带子代理类型，主会话的不带。
+    /// grok 的 payload 是 camelCase，sidecar 原样转发
+    #[serde(rename = "subagentType")]
+    pub subagent_type: Option<String>,
     /// 工具名称（PreToolUse/PostToolUse 时有值）
     pub tool_name: Option<String>,
     /// SessionEnd 的结束原因（clear / logout / prompt_input_exit / other），
@@ -97,6 +105,28 @@ pub struct HookPayload {
     /// agy 事件的 `lastUserInput` 是否非空(正文不经 sidecar 转发,只留这一位)。
     /// `false` = 子代理会话的事件(实测子代理的 `lastUserInput` 恒为空串)。
     pub has_user_input: Option<bool>,
+}
+
+impl HookPayload {
+    /// 主会话自己此刻所在的目录；这条事件说明不了时是 `None`。
+    ///
+    /// 子代理可以各有各的工作目录（Claude / grok 的 `isolation: "worktree"` 给每个子代理单开
+    /// 一个 worktree），它触发的事件带的是**它的**目录，主会话并没有挪地方。照单全收的话，
+    /// 几个子代理并行时 pane 的 worktree 关联会随每条事件在它们之间来回跳。所以两类不算：
+    ///
+    /// - 带子代理标记的（`agent_id` / `subagentType`）；
+    /// - `Notification`：子代理等权限确认时 Claude 发的这条**不带** `agent_id`，`cwd` 却是
+    ///   子代理的（2.1.354 实测），光看 payload 分不出来。目录只随工具调用变，前后的工具
+    ///   事件照样会报，略过它不漏信息。
+    fn session_cwd(&self, event: &str) -> Option<&str> {
+        let in_subagent = [&self.agent_id, &self.subagent_type]
+            .into_iter()
+            .any(|mark| mark.as_deref().is_some_and(|m| !m.is_empty()));
+        if in_subagent || event == "Notification" {
+            return None;
+        }
+        self.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty())
+    }
 }
 
 /// Hook 状态信息，供 UI 查询
@@ -1835,9 +1865,9 @@ fn handle_hook_payload(
                 // 目录:构造出来的假路径与已被删掉的 worktree 一并挡在这里,
                 // 续接时回落 pane 自己的 cwd,而不是让 create_pty 直接失败。
                 let cwd = payload
-                    .cwd
-                    .clone()
-                    .filter(|p| std::path::Path::new(p).is_dir());
+                    .session_cwd(event)
+                    .filter(|p| std::path::Path::new(p).is_dir())
+                    .map(str::to_string);
                 // 会话身份变化(新会话/换会话)时通知上层,供布局持久化
                 // 记录「退出时该 pane 正跑着哪个 AI 会话」以便重启续接
                 emitter.notify_session_identity(SessionIdentity {
@@ -1851,8 +1881,9 @@ fn handle_hook_payload(
         // 会话当前目录:同一会话中途 `EnterWorktree` / `ExitWorktree`(Claude 另有
         // `CwdChanged` 事件)后,后续每个事件的 payload.cwd 都是新目录。身份没变时上面那条
         // 不会报,这里单独去重上报,上层据此把 pane 关联到对应的 worktree 项目。
+        // 只认主会话自己的目录,子代理的不算(见 `session_cwd`)。
         // 先比字符串再 stat:绝大多数事件目录没变,不碰盘;不存在的目录同样挡掉(无鉴权端点)
-        if let Some(cwd) = payload.cwd.as_deref().filter(|c| !c.trim().is_empty())
+        if let Some(cwd) = payload.session_cwd(event)
             && hook_state.cwd_differs(pty_id, cwd)
             && std::path::Path::new(cwd).is_dir()
             && hook_state.set_cwd(pty_id, cwd)
@@ -3771,80 +3802,205 @@ mod tests {
         assert!(state.is_hook_enabled(overflow_id));
     }
 
+    /// 「会话当前目录」用例的台子:一棵真实存在的临时目录树(上报前要过 `is_dir`),外加
+    /// hook server 往上报的目录与会话身份。
+    struct CwdBench {
+        root: std::path::PathBuf,
+        state: HookState,
+        tracker: SessionTracker,
+        emitter: StatusEmitter,
+        seen: Arc<CwdSeen>,
+    }
+
+    #[derive(Default)]
+    struct CwdSeen {
+        cwds: parking_lot::Mutex<Vec<Option<String>>>,
+        identities: parking_lot::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl crate::StatusSink for Arc<CwdSeen> {
+        fn status_changed(&self, _change: crate::monitor::StatusChange) {}
+        fn session_identified(&self, identity: SessionIdentity) {
+            self.identities
+                .lock()
+                .push((identity.session_id, identity.cwd));
+        }
+        fn cwd_changed(&self, change: crate::PaneCwd) {
+            assert_eq!(change.pty_id, CwdBench::PTY);
+            self.cwds.lock().push(change.cwd);
+        }
+    }
+
+    impl CwdBench {
+        const PTY: u32 = 9;
+
+        fn new(name: &str) -> Self {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("mt-hook-cwd-{name}-{ts}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let seen = Arc::new(CwdSeen::default());
+            Self {
+                root,
+                state: HookState::new(),
+                tracker: SessionTracker::new(),
+                emitter: StatusEmitter::new(Arc::new(seen.clone())),
+                seen,
+            }
+        }
+
+        /// 建出 `rel` 目录,返回它的完整路径(空串 = 根)。
+        fn dir(&self, rel: &str) -> String {
+            let path = self.root.join(rel);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+
+        /// 送一条 Claude 的事件;`extra` 里的字段并进 payload(同名覆盖)。
+        fn send(&self, event: &str, cwd: &str, extra: serde_json::Value) {
+            let mut body = serde_json::json!({
+                "pty_id": Self::PTY,
+                "event": event,
+                "agent": "claude-code",
+                "session_id": "s-1",
+                "cwd": cwd
+            });
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(extra.as_object().cloned().unwrap_or_default());
+            handle_hook_payload(payload(body), &self.state, &self.emitter, &self.tracker);
+        }
+
+        fn cwds(&self) -> Vec<Option<String>> {
+            self.seen.cwds.lock().clone()
+        }
+    }
+
+    impl Drop for CwdBench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
     /// 同一会话中途换目录(`EnterWorktree`)也要往上报当前目录:身份不变那条不报,这条单独
     /// 去重上报;不存在的目录挡掉;最后一个会话 SessionEnd 时报 `None` 撤关联。
     #[test]
     fn hook_cwd_change_within_session_is_reported_and_cleared_on_session_end() {
-        struct Sink(Arc<parking_lot::Mutex<Vec<crate::PaneCwd>>>);
-        impl crate::StatusSink for Sink {
-            fn status_changed(&self, _change: crate::monitor::StatusChange) {}
-            fn cwd_changed(&self, change: crate::PaneCwd) {
-                self.0.lock().push(change);
-            }
-        }
-        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let state = HookState::new();
-        let tracker = SessionTracker::new();
-        let emitter = StatusEmitter::new(Arc::new(Sink(seen.clone())));
+        let bench = CwdBench::new("switch");
+        let root = bench.dir("");
+        let wt = bench.dir(".claude/worktrees/feat");
+        let gone = bench.root.join("gone").to_string_lossy().into_owned();
+        let send = |event: &str, cwd: &str| bench.send(event, cwd, serde_json::json!({}));
 
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root_dir = std::env::temp_dir().join(format!("mt-hook-cwd-test-{ts}"));
-        let wt = root_dir.join(".claude").join("worktrees").join("feat");
-        std::fs::create_dir_all(&wt).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(root_dir.clone());
-        let root = root_dir.as_path();
-        let root_s = root.to_string_lossy().into_owned();
-        let wt_s = wt.to_string_lossy().into_owned();
-        let send = |event: &str, cwd: &str| {
-            handle_hook_payload(
-                payload(serde_json::json!({
-                    "pty_id": 9,
-                    "event": event,
-                    "agent": "claude-code",
-                    "session_id": "s-1",
-                    "cwd": cwd
-                })),
-                &state,
-                &emitter,
-                &tracker,
-            );
+        send("SessionStart", &root);
+        send("UserPromptSubmit", &root); // 没变:不重复报
+        send("PostToolUse", &wt); // EnterWorktree 之后
+        send("PreToolUse", &wt);
+        send("PreToolUse", &gone); // 不存在:挡掉
+        assert_eq!(bench.state.cwd_of(CwdBench::PTY).as_deref(), Some(&*wt));
+        send("SessionEnd", &wt);
+
+        assert_eq!(bench.cwds(), [Some(root), Some(wt), None]);
+        assert_eq!(bench.state.cwd_of(CwdBench::PTY), None);
+    }
+
+    /// 子代理各在自己的 worktree 里并行跑(Claude `isolation: "worktree"`)时,它们触发的事件
+    /// 与主会话同一个 `session_id`、`cwd` 却是各自的 worktree。pane 的当前目录只跟主会话走,
+    /// 不许在子代理之间来回跳。事件次序与字段取自 2.1.354 实测。
+    #[test]
+    fn subagent_cwd_does_not_move_pane_cwd() {
+        let bench = CwdBench::new("subagents");
+        let root = bench.dir("");
+        let sub = bench.dir("sub");
+        let wt_a = bench.dir(".claude/worktrees/agent-a0d7d69e493ec3d93");
+        let wt_b = bench.dir(".claude/worktrees/agent-a507c01a326607d2e");
+        let main = |event: &str, cwd: &str| bench.send(event, cwd, serde_json::json!({}));
+        let agent = |event: &str, id: &str, cwd: &str| {
+            let extra = serde_json::json!({ "agent_id": id, "agent_type": "general-purpose" });
+            bench.send(event, cwd, extra);
         };
 
-        send("SessionStart", &root_s);
-        send("UserPromptSubmit", &root_s); // 没变:不重复报
-        send("PostToolUse", &wt_s); // EnterWorktree 之后
-        send("PreToolUse", &wt_s);
-        send("PreToolUse", &root.join("gone").to_string_lossy()); // 不存在:挡掉
-        assert_eq!(state.cwd_of(9).as_deref(), Some(wt_s.as_str()));
-        send("SessionEnd", &wt_s);
+        main("SessionStart", &root);
+        main("PreToolUse", &root); // 派出两个子代理
+        agent("SubagentStart", "a0d7", &wt_a);
+        agent("SubagentStart", "a507", &wt_b);
+        main("PostToolBatch", &root);
+        agent("PreToolUse", "a0d7", &wt_a);
+        agent("PreToolUse", "a507", &wt_b);
+        main("PostToolUse", &sub); // 主会话自己 cd 了
+        agent("PostToolUse", "a0d7", &wt_a);
+        agent("PostToolBatch", "a507", &wt_b);
+        main("Stop", &sub);
+        assert_eq!(bench.cwds(), [Some(root), Some(sub.clone())]);
 
-        let got = seen.lock().clone();
+        // 只是不挪目录,状态照旧跟着走:主会话停下后子代理还在干活,仍是工作中
+        agent("PreToolUse", "a507", &wt_b);
         assert_eq!(
-            got,
-            vec![
-                crate::PaneCwd {
-                    pty_id: 9,
-                    cwd: Some(root_s.clone())
-                },
-                crate::PaneCwd {
-                    pty_id: 9,
-                    cwd: Some(wt_s.clone())
-                },
-                crate::PaneCwd {
-                    pty_id: 9,
-                    cwd: None
-                },
-            ]
+            bench.state.get_status(CwdBench::PTY).as_deref(),
+            Some("ai-working")
         );
-        assert_eq!(state.cwd_of(9), None);
+        // 子代理等权限:PermissionRequest 带 agent_id,几秒后的 Notification 不带、cwd 却仍是
+        // 子代理的。黄灯照点,目录不动
+        agent("PermissionRequest", "a507", &wt_b);
+        let prompt = serde_json::json!({ "notification_type": "permission_prompt" });
+        bench.send("Notification", &wt_b, prompt);
+        assert_eq!(
+            bench.emitter.last_cause(CwdBench::PTY).as_deref(),
+            Some("PermissionRequest")
+        );
+        agent("SubagentStop", "a507", &wt_b);
+        agent("SubagentStop", "a0d7", &wt_a);
+        assert_eq!(bench.state.cwd_of(CwdBench::PTY), Some(sub));
+
+        // 主会话真进了某个子代理的 worktree(去验收 / 合并):照常跟过去
+        main("PostToolUse", &wt_a);
+        assert_eq!(bench.state.cwd_of(CwdBench::PTY), Some(wt_a));
+    }
+
+    /// 「在不在子代理里」各家的判据:Claude / Codex 是 `agent_id`(`claude --agent x` 的主会话
+    /// 只带 `agent_type`,不能误伤),grok 是 `subagentType`。
+    #[test]
+    fn subagent_markers_differ_by_agent() {
+        let bench = CwdBench::new("markers");
+        let root = bench.dir("");
+        let wt = bench.dir("wt");
+        bench.send("SessionStart", &root, serde_json::json!({}));
+        for extra in [
+            serde_json::json!({ "agent_id": "a1" }),
+            serde_json::json!({ "agent": "codex", "agent_id": "t-2", "agent_type": "default" }),
+            serde_json::json!({ "agent": "grok", "subagentType": "explore" }),
+        ] {
+            bench.send("PreToolUse", &wt, extra.clone());
+            assert_eq!(
+                bench.state.cwd_of(CwdBench::PTY).as_deref(),
+                Some(&*root),
+                "{extra}"
+            );
+        }
+        for extra in [
+            serde_json::json!({ "agent_type": "reviewer" }),
+            serde_json::json!({ "agent_id": null }),
+            serde_json::json!({ "agent_id": "" }),
+        ] {
+            bench.send("PreToolUse", &wt, extra.clone());
+            assert_eq!(
+                bench.state.cwd_of(CwdBench::PTY).as_deref(),
+                Some(&*wt),
+                "{extra}"
+            );
+            bench.send("PostToolUse", &root, serde_json::json!({}));
+        }
+    }
+
+    /// hook 中途才接上、第一条就来自子代理:会话身份照记(`session_id` 是主会话的),但续接用的
+    /// 启动目录不能记成子代理的 worktree —— 那是个临时目录,`--resume` 也不在那个桶里找。
+    #[test]
+    fn identity_first_seen_in_subagent_has_no_cwd() {
+        let bench = CwdBench::new("identity");
+        let wt = bench.dir("wt");
+        bench.send("PreToolUse", &wt, serde_json::json!({ "agent_id": "a1" }));
+        assert_eq!(*bench.seen.identities.lock(), [("s-1".to_string(), None)]);
+        assert!(bench.cwds().is_empty());
     }
 }
