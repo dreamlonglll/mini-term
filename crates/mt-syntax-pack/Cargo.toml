@@ -1,6 +1,10 @@
 [package]
 name = "mt-syntax-pack"
-version.workspace = true
+# ⚠️ 版本号**刻意写死、不跟随主程序发版**(`mt-syntax-pack-abi` 同理):扩展按内容寻址分发,哈希变了
+# 用户就得重新下载。而版本号会进 cargo 的元数据哈希,macOS 上那个哈希随构建目录写进动态库的
+# install name —— 跟着发版变,就是语法一个字没动、每版的字节都不同。
+# Windows 那一半(链接时间戳)见 build.rs;守门在 tests/packExtensions.test.cjs。
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

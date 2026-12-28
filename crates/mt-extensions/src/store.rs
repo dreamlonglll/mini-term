@@ -321,6 +321,29 @@ impl Extensions {
         }
     }
 
+    /// 本机装过 `id`,但装着的是**别的版本**、当前清单那份还没装 —— 主程序升级后扩展内容也换代了。
+    /// 升级自愈靠它决定要不要替用户补下:从没装过的、在设置页删掉了的([`Self::remove`] 连全部
+    /// 版本一起删)都不算。
+    ///
+    /// 认的就是 [`Self::gc`] 多留的那一份,所以与 GC 谁先跑结果都一样。只 stat,不算哈希。
+    pub fn is_outdated(&self, id: ComponentId) -> bool {
+        let (Some(component), Some(root)) = (self.component(id), self.root.as_deref()) else {
+            return false;
+        };
+        if self.status(id) != ComponentStatus::Missing {
+            return false;
+        }
+        let Ok(children) = fs::read_dir(root.join(id.as_str())) else {
+            return false;
+        };
+        children.flatten().any(|child| {
+            let name = child.file_name();
+            let name = name.to_string_lossy();
+            name != component.version_dir()
+                && fs::symlink_metadata(child.path()).is_ok_and(|meta| is_version_dir(&name, &meta))
+        })
+    }
+
     /// 给一次下载准备暂存路径:`{root}/.downloads/<asset>.<随机>.part`(目录不在就建)。
     pub fn new_download_path(&self, id: ComponentId) -> Result<PathBuf, ExtensionError> {
         let component = self.require_component(id)?;
@@ -487,7 +510,7 @@ impl Extensions {
                     continue;
                 }
                 match fs::symlink_metadata(&child_path) {
-                    Ok(meta) if meta.is_dir() && !child_name.starts_with('.') => {
+                    Ok(meta) if is_version_dir(&child_name, &meta) => {
                         others.push((installed_at(&child_path, &meta), child_path));
                     }
                     // 散落的文件 / 符号链接 / 别的点目录:不是版本目录
@@ -709,6 +732,11 @@ fn purge_into(path: &Path, report: &mut GcReport) {
         Ok(()) => report.removed.push(path.to_path_buf()),
         Err(_) => report.kept.push(path.to_path_buf()),
     }
+}
+
+/// id 目录下的这一项是不是一个版本目录:真目录,且不是暂存 / 回收区那类点目录。
+fn is_version_dir(name: &str, meta: &fs::Metadata) -> bool {
+    meta.is_dir() && !name.starts_with('.')
 }
 
 /// 一个版本目录是什么时候装的:目录里常规文件的最新 mtime;一个文件都没有时退回目录自身的

@@ -23,6 +23,12 @@
 //! 同一进程只加载一次。在设置 →「扩展」页下载 / 导入语法包,或在文件预览的顶部提示条
 //! (`file_viewer::render_syntax_pack_banner`,走 [`crate::extensions::Origin::SyntaxBanner`])
 //! 点下载后,扩展服务的事件泵调 [`on_extensions_changed`] 当场加载,不必重启。
+//!
+//! # 主程序升级之后
+//!
+//! 语法包按内容寻址:内容没变就还是同一份,升级后接着用、不重下(构建可复现,见
+//! `crates/mt-syntax-pack/build.rs`)。内容真变了(换工具链 / 升级语法)时,**以前装过**的用户由
+//! [`heal_if_outdated`] 在后台补下新的那份;从没装过或在设置页删掉了的,仍旧等用户自己点。
 use std::cell::RefCell;
 use std::io::Read;
 use std::path::Path;
@@ -36,6 +42,7 @@ use mt_extensions::ComponentId;
 use mt_syntax_pack_abi::{self as abi, AbiStr, AbiStrList, PackLanguage, PackTable};
 use tree_sitter_language::LanguageFn;
 
+use crate::extensions::Origin;
 use crate::syntax_languages::{demote_catch_alls, zed_captures};
 
 /// 单个字符串的上限(查询原文最大的也就几十 KB;防坏表让我们去读半个进程的内存)。
@@ -103,7 +110,7 @@ pub fn language_list() -> String {
 
 /// 提示条「关闭」只管本次会话(进程级)。
 static BANNER_DISMISSED: AtomicBool = AtomicBool::new(false);
-/// 提示条点过「下载」、结果还没回来。
+/// 正在下载(提示条点的,或升级自愈发起的)、结果还没回来:提示条显示「下载中…」。
 static DOWNLOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub fn banner_dismissed() -> bool {
@@ -125,17 +132,38 @@ pub fn download_size() -> Option<String> {
     Some(crate::extensions::format_size(component.size))
 }
 
-/// 提示条的「下载」:走扩展服务(去重、校验、安装),装好后由 [`on_extensions_changed`]
-/// 当场加载。进度与失败原因走扩展服务那条原地更新的 toast(`Origin::SyntaxBanner`:用户的
-/// 显式动作,无冷却)。
+/// 提示条的「下载」。进度与失败原因走扩展服务那条原地更新的 toast(`Origin::SyntaxBanner`:
+/// 用户的显式动作,无冷却)。
 pub fn request_download(cx: &mut App) {
+    download(Origin::SyntaxBanner, cx);
+}
+
+/// 升级自愈:装过语法包、但主程序升级后清单换了一份 → 后台补下,装好当场加载,用户不必每次升级
+/// 再点一遍。从没装过 / 在设置页删掉了的不管(判据见 [`mt_extensions::Extensions::is_outdated`])。
+///
+/// 失败不推 toast(下次启动会再试):设置页标原因,文件预览的提示条照旧给「下载」。
+///
+/// 由 [`finish`] 接着调,不在启动回调里另起:`finish` 是前台任务,轮到它时启动回调已经整个跑完,
+/// 下载源与事件泵(`extensions::init`)必然就绪;状态也已经是 `Missing`,装好后的热加载接得上。
+fn heal_if_outdated(cx: &mut App) {
+    let outdated = cx
+        .background_executor()
+        .spawn(async { mt_extensions::global().is_outdated(ComponentId::SyntaxPack) });
+    cx.spawn(async move |cx| {
+        if outdated.await {
+            tracing::info!("[syntax-pack] 装着的是别的版本,后台下载当前清单这一份");
+            cx.update(|cx| download(Origin::SelfHeal, cx));
+        }
+    })
+    .detach();
+}
+
+/// 走扩展服务下载(去重、校验、安装),装好后由 [`on_extensions_changed`] 当场加载。
+fn download(origin: Origin, cx: &mut App) {
     if DOWNLOAD_REQUESTED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let receiver = crate::extensions::ensure(
-        ComponentId::SyntaxPack,
-        crate::extensions::Origin::SyntaxBanner,
-    );
+    let receiver = crate::extensions::ensure(ComponentId::SyntaxPack, origin);
     // 接收端是 oneshot:直接在 GPUI 任务里 await,不占线程(下载有自己的线程)。
     cx.spawn(async move |cx| {
         let result = receiver.await;
@@ -194,7 +222,10 @@ fn finish(result: Result<Option<Vec<Parsed>>, String>, cx: &mut App) {
             // Markdown 预览的代码围栏按注册表 generation 失效,但要等下一次重画才生效
             cx.refresh_windows();
         }
-        Ok(None) => set_state(PackState::Missing),
+        Ok(None) => {
+            set_state(PackState::Missing);
+            heal_if_outdated(cx);
+        }
         Err(error) => {
             tracing::warn!("[syntax-pack] not loaded: {error}");
             set_state(PackState::Failed(error));

@@ -202,3 +202,15 @@ test('与 Rust 侧共用的夹具仍由本脚本逐字节产出', async (t) => {
   }
   packer.verifyAssets(join(fixturesDir, 'extensions.json'), join(fixturesDir, 'assets'));
 });
+
+// 扩展按内容寻址:内容没变、字节却每版都变,用户就得每次升级重新下载一遍(v1.14.9 ~ v1.14.34 的
+// Windows / macOS 语法包就是这样)。两个来源各有一道:Windows 链接器写的时间戳与 PDB GUID 靠
+// `/Brepro`;macOS 的 install name 带着 cargo 的元数据哈希,版本号跟随发版它就跟着变。
+test('语法包内容不变时字节也不变:版本号不跟随主程序,MSVC 链接带 /Brepro', () => {
+  for (const name of ['mt-syntax-pack', 'mt-syntax-pack-abi']) {
+    const toml = fs.readFileSync(join(repoRoot, 'crates', name, 'Cargo.toml'), 'utf8');
+    assert.match(toml, /^version = "\d+\.\d+\.\d+"$/m, `${name} 的版本号要写死,不能用 version.workspace(理由见它的 Cargo.toml)`);
+  }
+  const build = fs.readFileSync(join(repoRoot, 'crates', 'mt-syntax-pack', 'build.rs'), 'utf8');
+  assert.match(build, /cargo::rustc-link-arg-cdylib=\/Brepro/);
+});

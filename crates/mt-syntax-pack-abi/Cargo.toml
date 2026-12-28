@@ -1,6 +1,8 @@
 [package]
 name = "mt-syntax-pack-abi"
-version.workspace = true
+# ⚠️ 版本号刻意写死、不跟随主程序发版:它进 `mt-syntax-pack` 的元数据哈希,理由见那边的 Cargo.toml。
+# 表结构的版本是 `ABI_VERSION`,与这里无关。
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

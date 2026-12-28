@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "mt-syntax-pack"
-version = "1.14.34"
+version = "0.1.0"
 dependencies = [
  "mt-syntax-pack-abi",
  "tree-sitter",
@@ -5915,7 +5915,7 @@ dependencies = [
 
 [[package]]
 name = "mt-syntax-pack-abi"
-version = "1.14.34"
+version = "0.1.0"
 
 [[package]]
 name = "mt-terminal"

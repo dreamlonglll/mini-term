@@ -637,7 +637,7 @@ impl AppStore {
     /// 启动时的 SSH 工具自愈 + SKILL.md 校正(main.rs 调一次)。
     ///
     /// 有项目启用了 SSH 工具、本机却没有 `mt-ssh-cli`(从随包 sidecar 的旧版本升级上来,或用户
-    /// 在设置里删了 `ssh-tools` 扩展)→ 后台下载 `ssh-tools`(**唯一的非显式下载**,
+    /// 在设置里删了 `ssh-tools` 扩展)→ 后台下载 `ssh-tools`(升级自愈,非显式下载,
     /// [`crate::extensions::Origin::SelfHeal`]:进度只在设置页、失败只记日志 + 设置页标原因,
     /// 不推 toast)。这时**不**跑校正 —— CLI 不在时不能把 SKILL.md 改指过去;装好后
     /// `extensions` 的 `Installed` 事件会再调 [`Self::reconcile_ssh_skills_in_background`]。

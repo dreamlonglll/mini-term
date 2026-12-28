@@ -874,6 +874,57 @@ fn 没有清单时只认旧布局与开发根目录() {
     );
 }
 
+/// 升级自愈的判据:只有「装过别的版本、当前清单那份还没装」才算。
+#[test]
+fn 装过别的版本而当前那份没装才算过期() {
+    let fixture = Fixture::new();
+    let (zip, helper) = helper_zip();
+    let current_dir = helper.version_dir().to_string();
+    let extensions = fixture.extensions(manifest_with(vec![helper]));
+    assert!(!extensions.is_outdated(HELPER), "从没装过");
+
+    // 暂存 / 回收区 / 散落的文件都不是装好的版本
+    let id_dir = fixture.root().join(HELPER.as_str());
+    fs::create_dir_all(id_dir.join(".tmp-1")).unwrap();
+    fs::create_dir_all(id_dir.join(".trash-1")).unwrap();
+    fs::write(id_dir.join("stray.txt"), b"x").unwrap();
+    assert!(!extensions.is_outdated(HELPER));
+    // 当前那份装坏了(目录在、文件不对)也不算:那不是升级换代
+    fs::create_dir_all(id_dir.join(&current_dir)).unwrap();
+    assert_eq!(extensions.status(HELPER), ComponentStatus::Missing);
+    assert!(!extensions.is_outdated(HELPER));
+
+    // 上一个版本装的那份还在 → 过期;GC 会留着它,先后都一样
+    let old = fixture.write(
+        "root/git-helper-linux-x86_64/0123456789abcdef/mt-git-helper",
+        b"older",
+    );
+    assert!(extensions.is_outdated(HELPER));
+    extensions.gc_at(SystemTime::now());
+    assert!(old.exists());
+    assert!(extensions.is_outdated(HELPER));
+    // 本版清单里没有的扩展、没有清单的构建都无从补起
+    fixture.write("root/ssh-tools/0123456789abcdef/mt-ssh-cli", b"x");
+    assert!(!extensions.is_outdated(ComponentId::SshTools));
+    let dev_build = Extensions::new(
+        Some(fixture.exe()),
+        Some(fixture.root()),
+        ManifestState::Missing,
+    );
+    assert!(!dev_build.is_outdated(HELPER));
+
+    // 装上当前那份就不过期了,旧的那份还留着也一样
+    extensions
+        .install_zip(HELPER, &fixture.write("h.zip", &zip))
+        .unwrap();
+    assert!(old.exists());
+    assert!(!extensions.is_outdated(HELPER));
+
+    // 用户在设置页删掉:连旧版本一起没了,不再替他补下
+    extensions.remove(HELPER).unwrap();
+    assert!(!extensions.is_outdated(HELPER));
+}
+
 // ─── GC ──────────────────────────────────────────────────────
 
 /// 把一个文件的修改时间设成「纪元 + `secs` 秒」。
