@@ -214,3 +214,10 @@ test('语法包内容不变时字节也不变:版本号不跟随主程序,MSVC �
   const build = fs.readFileSync(join(repoRoot, 'crates', 'mt-syntax-pack', 'build.rs'), 'utf8');
   assert.match(build, /cargo::rustc-link-arg-cdylib=\/Brepro/);
 });
+
+test('SSH 工具(sidecar)内容不变时字节也不变:版本号写死,MSVC 链接带 /Brepro', () => {
+  const toml = fs.readFileSync(join(repoRoot, 'sidecars', 'Cargo.toml'), 'utf8');
+  assert.match(toml, /^version = "\d+\.\d+\.\d+"$/m);
+  const build = fs.readFileSync(join(repoRoot, 'sidecars', 'build.rs'), 'utf8');
+  assert.match(build, /cargo::rustc-link-arg-bins=\/Brepro/);
+});
