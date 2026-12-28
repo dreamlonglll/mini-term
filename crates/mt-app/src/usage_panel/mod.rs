@@ -1271,31 +1271,32 @@ fn axis_labels(ticks: &[f64], left: bool, fmt: impl Fn(f64) -> String) -> Div {
     column
 }
 
-/// X 轴标签条。格子与绘图区的 band 一一对应(所以标签正对柱心),
-/// 两侧留出 Y 轴列的宽度让它与绘图区对齐。
+/// X 轴标签条。标签按柱心在绘图区里的比例**绝对定位**,正对柱心;两侧留出 Y 轴列的宽度让它与
+/// 绘图区对齐,首尾标签探出绘图区的那半截也落在这里。
+///
+/// 不把文字塞进与柱子等宽的格子:桶一多(近 6 个月起)每格只有几像素,标签会被折成竖排、
+/// 只露出前两位。
 ///
 /// `step` 由 [`mt_ui::chart::label_step`] 按实测宽度算 —— 等价原版
 /// `minTickGap={24}`(recharts 是逐个量文本宽度后跳过挤在一起的那些)。
 fn x_axis_labels(buckets: &[DailyStat], plot_width: f32) -> Div {
-    let step = mt_ui::chart::label_step(
-        buckets.len(),
-        plot_width,
-        CHART_X_LABEL_WIDTH,
-        CHART_X_MIN_GAP,
-    );
-    let mut row = div().flex().flex_1().min_w(px(0.0));
-    for (i, d) in buckets.iter().enumerate() {
+    let count = buckets.len();
+    // 字号跟着界面字号缩放,标签占的宽度也要跟着
+    let label_width = ui::font_px(CHART_X_LABEL_WIDTH);
+    let step = mt_ui::chart::label_step(count, plot_width, f32::from(label_width), CHART_X_MIN_GAP);
+    let mut row = div().relative().flex_1().min_w(px(0.0));
+    for (i, d) in buckets.iter().enumerate().step_by(step) {
         row = row.child(
             div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
+                .debug_selector(move || format!("usage-x-label-{i}"))
+                .absolute()
+                .top_0()
+                .left(relative(mt_ui::chart::band_center(i, count)))
+                .ml(-label_width / 2.0)
+                .w(label_width)
                 .text_center()
-                .child(if i % step == 0 {
-                    axis_date(&d.date)
-                } else {
-                    String::new()
-                }),
+                .whitespace_nowrap()
+                .child(axis_date(&d.date)),
         );
     }
     div()
@@ -3800,6 +3801,67 @@ mod tests {
         assert_eq!(axis_date("2026-08-19"), "08-19");
         assert_eq!(axis_date("09:00"), "09:00");
         assert_eq!(axis_date("00:00"), "00:00");
+    }
+
+    /// 单独渲染一条 X 轴标签,绘图区宽 `plot_width`。
+    struct AxisLabels {
+        buckets: Vec<DailyStat>,
+        plot_width: f32,
+    }
+
+    impl Render for AxisLabels {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(CHART_LEFT_AXIS + self.plot_width + CHART_RIGHT_AXIS))
+                .child(x_axis_labels(&self.buckets, self.plot_width))
+        }
+    }
+
+    /// 桶再多,标签也是横着的一行、正对柱心:「近 6 个月」每格只有七八像素,标签曾被折成竖排、
+    /// 只露出前两位。
+    #[gpui::test]
+    fn 时间轴标签再挤也不折行且正对柱心(cx: &mut gpui::TestAppContext) {
+        let plot_width = 1360.0;
+        let first = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let mut one_line = None;
+        for count in [7usize, 31, 184, 729] {
+            let buckets = first
+                .iter_days()
+                .take(count)
+                .map(|day| DailyStat {
+                    date: day.format("%Y-%m-%d").to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            let (_, vcx) = cx.add_window_view(|_, _| AxisLabels {
+                buckets,
+                plot_width,
+            });
+            vcx.run_until_parked();
+            let step =
+                mt_ui::chart::label_step(count, plot_width, CHART_X_LABEL_WIDTH, CHART_X_MIN_GAP);
+            let mut previous_right = f32::MIN;
+            for i in (0..count).step_by(step) {
+                let selector = Box::leak(format!("usage-x-label-{i}").into_boxed_str());
+                let label = vcx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("{count} 个桶:第 {i} 格该有标签"));
+                // 7 个桶时格子很宽,量出来的就是一行的高度
+                let one_line = *one_line.get_or_insert(label.size.height);
+                assert_eq!(label.size.height, one_line, "{count} 个桶:第 {i} 格折行了");
+                let want = CHART_LEFT_AXIS + plot_width * mt_ui::chart::band_center(i, count);
+                let got = f32::from(label.center().x);
+                assert!(
+                    (got - want).abs() < 1.0,
+                    "{count} 个桶:第 {i} 格的标签在 {got},柱心在 {want}"
+                );
+                assert!(
+                    f32::from(label.left()) > previous_right - 0.5,
+                    "{count} 个桶:第 {i} 格与前一个标签叠了"
+                );
+                previous_right = f32::from(label.right());
+            }
+        }
     }
 
     /// 图表版式常量与 recharts 的 JSX 逐条对齐 —— 改了任何一个都要在这里同步。
